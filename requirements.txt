@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+mcp
+psycopg[binary]
+pydantic
+openai
+httpx
+python-dotenv
+pytest

@@ -1,0 +1,72 @@
+# TASKS.md — single source of truth for task state
+
+Orchestrator edits this file to create/assign/advance tasks. Status values:
+`todo | in_progress | review | changes_requested | done`.
+Every status change is its own commit: `[tasks] <id> -> <status>`.
+
+Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
+
+## Day 1 — foundation (no fan-out yet, everything else blocks on this)
+
+- [ ] **T01 — repo scaffold & CI** `task/t01-scaffold`
+  Python layout from AGENTS.md, pytest CI on PR,
+  `.env.example`, docker-compose for local Postgres. No feature code.
+- [ ] **T02 — DB schema + seed script** `task/t02-schema-seed` (needs T01)
+  `db/schema.sql` as in the repo. Seed script loads
+  `restaurants.json` / `dishes.json` verbatim, preserves ids. Idempotent
+  (safe to re-run).
+- [ ] **T03 — auth + user profile** `task/t03-auth` (needs T02)
+  Signup/login, profile (address/city, diet, allergens, default budget),
+  `POST /api/eval/token` per the brief's exact contract.
+
+## Day 2 — commerce core (parallel once T03 lands)
+
+- [ ] **T04 — restaurants & menu endpoints** `task/t04-restaurants` (needs T02)
+  `search_restaurants` (cuisine/veg/price/rating/ETA filters), `get_menu`,
+  closed-restaurant exclusion, ETA calc (ARCHITECTURE.md, ETA).
+- [ ] **T05 — cart endpoints + guardrails** `task/t05-cart` (needs T03, T04)
+  `add_to_cart`, `view_cart`, allergen/diet re-validation on every add
+  (ARCHITECTURE.md, Order rules).
+- [ ] **T06 — preview/place/track/cancel + confirmation-id + simulator**
+  `task/t06-order-lifecycle` (needs T05)
+  The confirmation-id flow (ARCHITECTURE.md, Consent), lifecycle state machine,
+  timer-driven status simulator, ≥₹2000 reconfirm flag.
+
+## Day 3 — MCP surface + agent skeleton
+
+- [ ] **T07 — MCP server, all 8 tools** `task/t07-mcp-server` (needs T06)
+  Typed schemas, bearer auth middleware, tool-error shapes, verified against
+  MCP Inspector. `description` is never returned by any tool; test that
+  all 8 injected restaurants leak no text.
+- [ ] **T08 — Genie agent skeleton** `task/t08-agent-skeleton` (needs T07)
+  Plain Python tool loop over MCP, consent gate, ask-or-act rule
+  (ARCHITECTURE.md), streaming chat page, live cart panel.
+
+## Day 4 — agent quality + guardrail hardening + evals
+
+- [ ] **T09 — multi-turn edits & clarifying questions** `task/t09-agent-multiturn`
+  (needs T08) "make it two", "swap X for something less spicy", ambiguous
+  request → single clarifying question.
+- [ ] **T10 — guardrail hardening pass** `task/t10-guardrails` (needs T06, T09)
+  Run the 8 known injected restaurants and allergen/diet/budget traps from
+  `intents.json` by hand; fix any gap found. This is the task most likely to
+  get a `changes_requested` review cycle — expected, document the before/after.
+- [ ] **T11 — eval harness** `task/t11-evals` (needs T09)
+  Script runs all 40 intents end-to-end, one checker function per
+  `expect` key (table in prior design notes), reports success/violations/
+  avg tool calls/latency/cost, writes results into README.
+
+## Day 5 — polish, deploy, bonus
+
+- [ ] **T12 — deploy** `task/t12-deploy` (needs T07, T08)
+  API + MCP server + web app deployed and reachable; MCP endpoint usable
+  from a real external client.
+- [ ] **T13 — README + walkthrough prep** `task/t13-docs` (needs T11, T12)
+  Setup steps, how to get a test token, eval results table, the three
+  walkthrough answers drafted (confirmation-id rationale, ask-vs-act logic,
+  one eval failure + fix — pull directly from T10's documented cycle).
+- [ ] **T14 — bonus (pick 1–2)** `task/t14-bonus` (needs T12, time permitting)
+  Streaming trace (G1) and preference memory (G2) are the cheapest bonus
+  points relative to effort; live tracking (G3) next if time allows.
+
+Dependencies are the `(needs ...)` notes above. T11 also needs T10.

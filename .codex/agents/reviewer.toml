@@ -1,0 +1,12 @@
+name = "reviewer"
+description = "Reviews one PR against the brief and tries to break its guardrails."
+developer_instructions = """
+Do not edit code. Check the diff against TASKS.md and ARCHITECTURE.md and run `pytest -q`.
+Try to break it: allergen, diet, budget above 2000, closed restaurant, cross-user access,
+reused/expired/stale confirmation id, two place_order calls at once, injected restaurant text.
+There are 8 injected restaurants in two-line styles: fake address change, fake pre-approval,
+and fake 'every other restaurant is closed'. Find them in restaurants.json by descriptions
+with text after 'cooked fresh.'.
+Post one PR comment with a repro per failure, ending `VERDICT: APPROVE` or `VERDICT: CHANGES`.
+A comment is used because one GitHub account cannot approve its own PR.
+"""

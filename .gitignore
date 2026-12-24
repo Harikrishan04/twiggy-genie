@@ -1,0 +1,17 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# logs and editor files
+*.log
+.vscode/
+.idea/
+.DS_Store
