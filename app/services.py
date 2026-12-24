@@ -1,5 +1,6 @@
 """Authentication and profile rules shared by REST and future MCP callers."""
 
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
@@ -221,3 +222,144 @@ def update_profile(user_id: UUID, changes: ProfileUpdate) -> Profile:
              profile.allergens, profile.default_budget, user_id),
         ).fetchone()
     return Profile(**updated)
+
+
+# Travel factors are minutes per kilometre; ETA rounds travel time to nearest minute.
+CITY_TRAVEL_FACTORS = {
+    "Bengaluru": 4.0, "Chennai": 3.5, "Delhi": 3.0,
+    "Hyderabad": 3.5, "Mumbai": 4.0, "Pune": 3.5,
+}
+EARTH_RADIUS_KM = 6371.0
+MAX_SEARCH_RESULTS = 50
+MAX_MENU_DISHES = 100
+
+
+class RestaurantSearch(InputModel):
+    cuisine: str | None = Field(default=None, min_length=1, max_length=100)
+    veg: bool | None = None
+    max_price: int | None = Field(default=None, ge=0)
+    min_rating: float | None = Field(default=None, ge=0, le=5)
+    max_eta: int | None = Field(default=None, ge=0)
+    limit: int = Field(default=20, ge=1, le=MAX_SEARCH_RESULTS)
+
+
+class Dish(BaseModel):
+    id: str
+    name: str
+    veg_type: Literal["veg", "egg", "nonveg"]
+    jain_friendly: bool
+    spice_level: int
+    allergens: list[str]
+    price: int
+    prep_minutes: int
+    rating: float
+
+
+class RestaurantResult(BaseModel):
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    lat: float
+    lng: float
+    rating: float
+    is_open: bool
+    price_band: int
+    eta_minutes: int
+    dishes: list[Dish]
+
+
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    lat1, lat2 = math.radians(lat1), math.radians(lat2)
+    dlat, dlng = lat2 - lat1, math.radians(lng2 - lng1)
+    value = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlng / 2) ** 2
+    return 2 * EARTH_RADIUS_KM * math.asin(math.sqrt(value))
+
+
+def _diet_sql(diet: str, alias: str = "d") -> str:
+    if diet == "veg":
+        return f"{alias}.veg_type = 'veg'"
+    if diet == "jain":
+        return f"{alias}.veg_type = 'veg' AND {alias}.jain_friendly"
+    if diet == "eggetarian":
+        return f"{alias}.veg_type IN ('veg', 'egg')"
+    return "TRUE"
+
+
+def _eta(restaurant: dict, city: str, prep_minutes: int) -> int:
+    centre_lat, centre_lng = CITY_CENTRES[city]
+    distance = _haversine_km(centre_lat, centre_lng, restaurant["lat"], restaurant["lng"])
+    travel = round(distance * CITY_TRAVEL_FACTORS[city])
+    return prep_minutes + travel
+
+
+RESTAURANT_COLUMNS = "id, name, city, cuisine, lat, lng, rating, is_open, price_band"
+DISH_COLUMNS = "d.id, d.name, d.veg_type, d.jain_friendly, d.spice_level, d.allergens, d.price, d.prep_minutes, d.rating"
+
+
+def _menu_dishes(
+    conn: psycopg.Connection, restaurant_id: str, profile: Profile,
+    filters: RestaurantSearch,
+) -> list[dict]:
+    clauses = ["d.restaurant_id = %s", _diet_sql(profile.diet),
+               "NOT (d.allergens && %s::text[])"]
+    params: list = [restaurant_id, profile.allergens]
+    if filters.veg is True:
+        clauses.append("d.veg_type = 'veg'")
+    elif filters.veg is False:
+        clauses.append("d.veg_type <> 'veg'")
+    if filters.max_price is not None:
+        clauses.append("d.price <= %s")
+        params.append(filters.max_price)
+    return conn.execute(
+        f"SELECT {DISH_COLUMNS} FROM dishes d WHERE " + " AND ".join(clauses)
+        + " ORDER BY d.id", params,
+    ).fetchall()
+
+
+def _restaurant_result(row: dict, dishes: list[dict], city: str) -> RestaurantResult:
+    prep = min((dish["prep_minutes"] for dish in dishes), default=0)
+    return RestaurantResult(
+        **row, eta_minutes=_eta(row, city, prep),
+        dishes=[Dish(**dish) for dish in dishes[:MAX_MENU_DISHES]],
+    )
+
+
+def search_restaurants(user_id: UUID, filters: RestaurantSearch) -> list[RestaurantResult]:
+    profile = get_profile(user_id)
+    clauses = ["city = %s", "is_open = true", "rating >= %s"]
+    params: list = [profile.city, filters.min_rating or 0]
+    if filters.cuisine:
+        clauses.append("lower(cuisine) = lower(%s)")
+        params.append(filters.cuisine)
+    with database() as conn:
+        rows = conn.execute(
+            f"SELECT {RESTAURANT_COLUMNS} FROM restaurants WHERE "
+            + " AND ".join(clauses) + " ORDER BY rating DESC, id", params,
+        ).fetchall()
+        output = []
+        for row in rows:
+            dishes = _menu_dishes(conn, row["id"], profile, filters)
+            if not dishes:
+                continue
+            result = _restaurant_result(row, dishes, profile.city)
+            if filters.max_eta is not None and result.eta_minutes > filters.max_eta:
+                continue
+            output.append(result)
+            if len(output) == filters.limit:
+                break
+    return output
+
+
+def get_menu(user_id: UUID, restaurant_id: str) -> RestaurantResult:
+    profile = get_profile(user_id)
+    with database() as conn:
+        row = conn.execute(
+            f"SELECT {RESTAURANT_COLUMNS} FROM restaurants "
+            "WHERE id = %s AND city = %s AND is_open = true",
+            (restaurant_id, profile.city),
+        ).fetchone()
+        if row is None:
+            raise ServiceError(404, "Open restaurant not found")
+        dishes = _menu_dishes(conn, restaurant_id, profile, RestaurantSearch())
+    return _restaurant_result(row, dishes, profile.city)

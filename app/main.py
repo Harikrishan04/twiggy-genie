@@ -60,3 +60,15 @@ def get_profile(user_id: UserId) -> services.Profile:
 @app.patch("/api/profile", response_model=services.Profile)
 def update_profile(data: services.ProfileUpdate, user_id: UserId) -> services.Profile:
     return services.update_profile(user_id, data)
+
+
+@app.get("/api/restaurants", response_model=list[services.RestaurantResult])
+def search_restaurants(
+    filters: Annotated[services.RestaurantSearch, Depends()], user_id: UserId,
+) -> list[services.RestaurantResult]:
+    return services.search_restaurants(user_id, filters)
+
+
+@app.get("/api/restaurants/{restaurant_id}/menu", response_model=services.RestaurantResult)
+def get_menu(restaurant_id: str, user_id: UserId) -> services.RestaurantResult:
+    return services.get_menu(user_id, restaurant_id)

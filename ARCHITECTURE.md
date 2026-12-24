@@ -54,3 +54,15 @@ job). `cancel_order` only valid while status is `PLACED` or `ACCEPTED`.
 ## 8. Ask or act
 Ask one question when the request has no food, cuisine or constraint to search on, or refers to
 something that does not exist ("make it two" with an empty cart). Otherwise act.
+
+Restaurant ETA uses the fixed city centres above and documented factors in
+`app/services.py` (minutes per kilometre): Bengaluru 4.0, Chennai 3.5, Delhi
+3.0, Hyderabad 3.5, Mumbai 4.0, Pune 3.5. Travel is rounded to the nearest
+minute. The restaurant prep component is the shortest `prep_minutes` among
+that restaurant's eligible dishes after diet and allergen filtering, before
+the response cap;
+search applies the same dish filters (including max price/veg) when those are
+provided. Thus ETA represents the quickest eligible dish, not a restaurant-wide
+average. Search orders by rating descending then restaurant id ascending and
+caps results at 50; menus order dishes by id and cap at 100. Restaurant
+`description` is excluded from all response models and queries.

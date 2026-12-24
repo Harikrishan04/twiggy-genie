@@ -93,3 +93,34 @@ CI sets a dummy `JWT_SECRET` and never uses a real signing secret. Auth tests
 create disposable databases and cover signup/login, password hashing, profile
 isolation, validation, expired/tampered tokens, the eval contract, and upgrading
 an existing schema. As with seed tests, the local DB role needs `CREATEDB`.
+
+## Restaurant discovery API
+
+Both endpoints require `Authorization: Bearer <token>` and use the caller's
+current city, diet and allergens:
+
+- `GET /api/restaurants`: optional `cuisine` (case-insensitive exact match),
+  `veg` (`true` for veg dishes, `false` for egg/nonveg dishes), `max_price`
+  (per-dish rupees), `min_rating` (restaurant rating, 0–5), `max_eta`
+  (minutes), and `limit` (1–50, default 20). Numeric bounds are inclusive.
+  Returns open restaurants with at least one matching dish, ordered by rating
+  descending then ID. Limits apply after all filters.
+- `GET /api/restaurants/{restaurant_id}/menu`: returns an open restaurant and
+  its eligible dishes. Missing, closed and other-city restaurants return 404.
+  An open restaurant with no eligible dishes returns an empty menu.
+
+Each restaurant includes `eta_minutes` and up to 100 matching dishes ordered
+by ID. Restaurant descriptions are never selected or returned. Diet and
+allergen filtering cannot be relaxed by search parameters. `max_price` is an
+explicit discovery filter; the saved default budget is not automatically a
+per-dish price limit, and these endpoints do not create carts or orders.
+
+ETA uses the quickest eligible dish's preparation time plus rounded Haversine
+travel time from the fixed city centre, with the factors in `app/services.py`.
+Preparation considers all eligible dishes before the 100-dish response cap.
+For an empty menu, the prep component is zero. Search and menu share the same
+calculation, though search price/veg filters can change the eligible dishes.
+The dataset has no user coordinates beyond city centres; addresses are not
+geocoded. `is_open` is the source of availability; opening-hour strings are
+not interpreted. A restaurant closing between requests disappears on the
+next search/menu request.
