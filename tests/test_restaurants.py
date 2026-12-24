@@ -1,0 +1,140 @@
+"""Restaurant discovery uses the caller's profile and real SQL queries."""
+
+import math
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+
+from app import services
+from test_auth import auth_database, bearer, client, eval_token  # noqa: F401
+
+
+@pytest.fixture
+def catalog(auth_database: str) -> None:
+    with psycopg.connect(auth_database) as conn:
+        for rid, city, opened, rating, latitude in [
+            ('closed', 'Mumbai', False, 5, 19.076),
+            ('foreign', 'Delhi', True, 5, 28.6139),
+            ('ineligible', 'Mumbai', True, 4.9, 19.076),
+            ('near', 'Mumbai', True, 4.8, 19.076),
+            ('far', 'Mumbai', True, 4.7, 19.176),
+        ]:
+            conn.execute(
+                "INSERT INTO restaurants VALUES (%s,%s,%s,'Indian',%s,%s,72.8777,%s,'all day',%s,2)",
+                (rid, rid, city, 'INJECTED SECRET DESCRIPTION', latitude, rating, opened),
+            )
+        for rid in ('closed', 'foreign', 'ineligible', 'near', 'far'):
+            variants = [('meat', 'nonveg', False, [], 300, 5)]
+            if rid != 'ineligible':
+                variants += [('veg', 'veg', False, [], 150, 20),
+                             ('jain', 'veg', True, [], 100, 15),
+                             ('egg', 'egg', True, [], 200, 10),
+                             ('milk', 'veg', True, ['milk'], 50, 1)]
+            for suffix, diet, jain, allergens, price, prep in variants:
+                conn.execute(
+                    "INSERT INTO dishes VALUES (%s,%s,%s,%s,%s,1,%s,%s,%s,4.5)",
+                    (rid + '-' + suffix, rid, suffix, diet, jain, allergens, price, prep),
+                )
+
+
+def headers(client: TestClient, **changes: object) -> dict[str, str]:
+    return bearer(eval_token(client, diet='nonveg', allergens=['milk'], **changes))
+
+
+@pytest.mark.parametrize('diet,expected', [
+    ('veg', {'veg', 'jain'}), ('jain', {'jain'}),
+    ('eggetarian', {'veg', 'jain', 'egg'}),
+    ('nonveg', {'veg', 'jain', 'egg', 'meat'}),
+])
+def test_profile_diet_and_allergens_apply_to_search_and_menu(client, catalog, diet, expected):
+    auth = bearer(eval_token(client, diet=diet, allergens=['milk']))
+    menu = client.get('/api/restaurants/near/menu', headers=auth)
+    assert menu.status_code == 200
+    assert {d['name'] for d in menu.json()['dishes']} == expected
+    search = client.get('/api/restaurants', headers=auth)
+    assert search.status_code == 200
+    near = next(r for r in search.json() if r['id'] == 'near')
+    assert near == menu.json()
+    assert {r['id'] for r in search.json()} <= {'ineligible', 'near', 'far'}
+    for response in (menu, search):
+        assert 'description' not in response.text.lower()
+        assert 'INJECTED SECRET' not in response.text
+
+
+def test_search_filters_and_limit_after_eligibility(client, catalog):
+    auth = headers(client)
+    result = client.get('/api/restaurants', headers=auth, params={
+        'cuisine': 'iNdIaN', 'veg': 'true', 'max_price': 100,
+        'min_rating': 4.8, 'limit': 1,
+    })
+    assert result.status_code == 200
+    assert [r['id'] for r in result.json()] == ['near']
+    assert [d['name'] for d in result.json()[0]['dishes']] == ['jain']
+    assert result.json()[0]['eta_minutes'] == 15
+    for params in ({'max_price': 0}, {'min_rating': 5}, {'cuisine': "' OR true --"}):
+        assert client.get('/api/restaurants', headers=auth, params=params).json() == []
+    result = client.get('/api/restaurants', headers=auth, params={'veg': 'false'})
+    assert {d['veg_type'] for r in result.json() for d in r['dishes']} == {'egg', 'nonveg'}
+
+
+def test_eta_matches_haversine_and_filter_boundary(client, catalog):
+    auth = headers(client)
+    # Exactly 0.1 degrees of latitude, same longitude: independent arc length.
+    expected = 5 + round(6371 * math.pi / 180 * 0.1 * 4)
+    menu = client.get('/api/restaurants/far/menu', headers=auth).json()
+    assert menu['eta_minutes'] == expected
+    assert client.get('/api/restaurants/near/menu', headers=auth).json()['eta_minutes'] == 5
+    at_limit = client.get('/api/restaurants', headers=auth, params={'max_eta': expected}).json()
+    below = client.get('/api/restaurants', headers=auth, params={'max_eta': expected - 1}).json()
+    assert 'far' in {r['id'] for r in at_limit}
+    assert 'far' not in {r['id'] for r in below}
+    assert all(r['eta_minutes'] <= expected - 1 for r in below)
+
+
+def test_closed_missing_other_city_and_closing_between_reads(client, catalog, auth_database):
+    auth = headers(client)
+    for rid in ('closed', 'foreign', 'missing'):
+        assert client.get(f'/api/restaurants/{rid}/menu', headers=auth).status_code == 404
+    assert client.get('/api/restaurants/near/menu', headers=auth).status_code == 200
+    with psycopg.connect(auth_database) as conn:
+        conn.execute("UPDATE restaurants SET is_open=false WHERE id='near'")
+    assert client.get('/api/restaurants/near/menu', headers=auth).status_code == 404
+    assert 'near' not in {r['id'] for r in client.get('/api/restaurants', headers=auth).json()}
+
+
+def test_requests_require_authentication(client, catalog):
+    for path in ('/api/restaurants', '/api/restaurants/near/menu'):
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers=bearer('invalid')).status_code == 401
+
+
+@pytest.mark.parametrize('params', [
+    {'max_price': -1}, {'max_price': 1.5}, {'min_rating': 5.1},
+    {'min_rating': 'nan'}, {'max_eta': -1}, {'limit': 0},
+    {'limit': 51}, {'veg': 'sometimes'}, {'cuisine': ''},
+])
+def test_invalid_filters(client, catalog, params):
+    assert client.get('/api/restaurants', headers=headers(client), params=params).status_code == 422
+
+
+def test_profile_changes_apply_immediately_and_do_not_affect_other_users(client, catalog):
+    first, second = headers(client), headers(client)
+    assert client.patch('/api/profile', headers=first, json={'diet': 'jain'}).status_code == 200
+    for auth, expected in ((first, {'jain'}), (second, {'jain', 'veg', 'egg', 'meat'})):
+        menu = client.get('/api/restaurants/near/menu', headers=auth).json()
+        assert {d['name'] for d in menu['dishes']} == expected
+    assert client.patch('/api/profile', headers=first, json={'city': 'Delhi'}).status_code == 200
+    assert [r['id'] for r in client.get('/api/restaurants', headers=first).json()] == ['foreign']
+
+
+def test_result_caps_and_prep_include_dishes_beyond_menu_cap(client, catalog, auth_database):
+    with psycopg.connect(auth_database) as conn:
+        for index in range(101):
+            conn.execute(
+                "INSERT INTO dishes VALUES (%s,'near','extra','veg',true,0,'{}',10,%s,4)",
+                (f'z{index:03}', 1 if index == 100 else 30),
+            )
+    result = client.get('/api/restaurants/near/menu', headers=headers(client)).json()
+    assert len(result['dishes']) == services.MAX_MENU_DISHES
+    assert result['eta_minutes'] == 1
