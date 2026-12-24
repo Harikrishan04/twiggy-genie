@@ -182,7 +182,7 @@ def test_profile_requires_bearer_token(client: TestClient) -> None:
 
 @pytest.mark.parametrize("changes", [
     {"diet": "vegan"}, {"city": "London"}, {"budget": -1}, {"budget": 1.5},
-    {"budget": True}, {"allergens": "peanuts"}, {"allergens": [""]},
+    {"budget": True}, {"budget": 2_147_483_648}, {"allergens": "peanuts"}, {"allergens": [""]},
     {"user_id": str(uuid4())}, {"address_lat": 1.0},
 ])
 def test_invalid_eval_input_does_not_create_user(client: TestClient, auth_database: str, changes: dict) -> None:
@@ -194,7 +194,7 @@ def test_invalid_eval_input_does_not_create_user(client: TestClient, auth_databa
 
 @pytest.mark.parametrize("changes", [
     {"city": "London"}, {"city": None}, {"diet": "vegan"}, {"diet": None},
-    {"default_budget": -1}, {"default_budget": True}, {"allergens": None},
+    {"default_budget": -1}, {"default_budget": True}, {"default_budget": 2_147_483_648}, {"allergens": None},
     {"allergens": [""]}, {"address": None}, {"address_lat": 0},
 ])
 def test_invalid_profile_edits_are_atomic(client: TestClient, changes: dict) -> None:
@@ -226,3 +226,26 @@ def test_existing_database_address_migration_preserves_users(client: TestClient,
     assert client.get("/api/profile", headers=bearer(token)).json() == original
     assert client.patch("/api/profile", headers=bearer(token), json={"address": "Migrated address"}).json()["address"] == "Migrated address"
     assert eval_token(client) != token
+
+
+def test_signup_budget_overflow_does_not_create_user(client: TestClient, auth_database: str) -> None:
+    response = client.post("/api/signup", json=SIGNUP_INPUT | {"default_budget": 2_147_483_648})
+    assert response.status_code == 422
+    with psycopg.connect(auth_database) as conn:
+        assert conn.execute("SELECT count(*) FROM users").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("budget", [0, 2001, 2_147_483_647])
+def test_supported_budget_boundaries_round_trip(client: TestClient, budget: int) -> None:
+    token = eval_token(client, budget=budget)
+    assert client.get("/api/profile", headers=bearer(token)).json()["default_budget"] == budget
+    signup = client.post("/api/signup", json=SIGNUP_INPUT | {"default_budget": budget})
+    assert signup.status_code == 201
+    headers = bearer(signup.json()["token"])
+    assert client.get("/api/profile", headers=headers).json()["default_budget"] == budget
+    # Change from a different value to ensure the update actually stores the boundary.
+    assert client.patch("/api/profile", headers=headers, json={"default_budget": 1}).status_code == 200
+    updated = client.patch("/api/profile", headers=headers, json={"default_budget": budget})
+    assert updated.status_code == 200
+    assert updated.json()["default_budget"] == budget
+    assert client.get("/api/profile", headers=headers).json()["default_budget"] == budget

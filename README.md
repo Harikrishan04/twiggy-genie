@@ -80,8 +80,8 @@ Profile requests use `Authorization: Bearer <token>`. Tokens are signed with
 `JWT_SECRET` using HS256 and expire after 24 hours; passwords are salted and
 hashed with Argon2 via pwdlib. Identity comes exclusively from the verified
 token. Profile bodies reject extra fields, including user IDs and coordinates.
-Diet is `veg`, `jain`, `eggetarian`, or `nonveg`; budgets are nonnegative integer
-rupees. Allergen lists are stored as supplied for later menu/cart validation.
+Diet is `veg`, `jain`, `eggetarian`, or `nonveg`; budgets are integer rupees
+from 0 through 2,147,483,647 (the database storage limit). Allergen lists are stored as supplied for later menu/cart validation.
 
 Supported cities are Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, and Pune,
 exactly the cities in the dataset. All users in a city use the same fixed

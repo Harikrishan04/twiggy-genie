@@ -24,7 +24,8 @@ CITY_CENTRES = {
     "Pune": (18.5204, 73.8567),
 }
 Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
-Budget = Annotated[int, Field(strict=True, ge=0)]
+# Match users.default_budget INTEGER so invalid values fail before a write.
+Budget = Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)]
 Allergen = Annotated[str, Field(min_length=1, max_length=100)]
 PASSWORD_HASH = PasswordHash.recommended()
 TOKEN_LIFETIME = timedelta(hours=24)
