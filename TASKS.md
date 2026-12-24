@@ -8,7 +8,7 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
 
 ## Day 1 — foundation (no fan-out yet, everything else blocks on this)
 
-- [ ] **T01 — repo scaffold & CI** `task/t01-scaffold` — `review`
+- [x] **T01 — repo scaffold & CI** `task/t01-scaffold` — `done`
   Python layout from AGENTS.md, pytest CI on PR,
   `.env.example`, docker-compose for local Postgres. No feature code.
 - [ ] **T02 — DB schema + seed script** `task/t02-schema-seed` (needs T01)
