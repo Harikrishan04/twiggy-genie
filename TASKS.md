@@ -15,7 +15,7 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
   `db/schema.sql` as in the repo. Seed script loads
   `restaurants.json` / `dishes.json` verbatim, preserves ids. Idempotent
   (safe to re-run).
-- [ ] **T03 — auth + user profile** `task/t03-auth` — `review` (needs T02)
+- [ ] **T03 — auth + user profile** `task/t03-auth` — `changes_requested` (needs T02)
   Signup/login, profile (address/city, diet, allergens, default budget),
   `POST /api/eval/token` per the brief's exact contract.
 
