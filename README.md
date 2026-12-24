@@ -32,7 +32,11 @@ application behavior follows ARCHITECTURE.md.
 
 Run these commands from the repository root. Seeding and database tests load
 `.env`; CI supplies `DATABASE_URL` through its environment. Tests expect the
-seeded database (120 restaurants and 3000 dishes).
+seeded database (120 restaurants and 3000 dishes). The seed integration test
+creates a uniquely named temporary database, applies the schema, and seeds it
+twice to verify every field and ID and check for duplicates. The database role
+must have `CREATEDB` permission. The test drops only its temporary database;
+it does not reset or modify the existing application database.
 
 ## Optional Docker Postgres
 
