@@ -1,15 +1,62 @@
-"""FastAPI entry point for Twiggy Genie."""
+"""FastAPI entry point. Business rules live in services."""
 
 from pathlib import Path
+from typing import Annotated
+from uuid import UUID
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from app import services
 
 app = FastAPI(title="Twiggy Genie")
 INDEX_PATH = Path(__file__).parent / "static" / "index.html"
+bearer = HTTPBearer(auto_error=False)
+
+
+@app.exception_handler(services.ServiceError)
+async def service_error(request: Request, exc: services.ServiceError) -> JSONResponse:
+    headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=headers)
+
+
+def current_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> UUID:
+    if credentials is None:
+        raise services.ServiceError(401, "Bearer token required")
+    return services.authenticate(credentials.credentials)
+
+
+UserId = Annotated[UUID, Depends(current_user)]
 
 
 @app.get("/", response_class=FileResponse)
 def index() -> FileResponse:
-    """Serve the application scaffold page."""
     return FileResponse(INDEX_PATH)
+
+
+@app.post("/api/signup", response_model=services.TokenResponse, status_code=201)
+def signup(data: services.SignupInput) -> services.TokenResponse:
+    return services.signup(data)
+
+
+@app.post("/api/login", response_model=services.TokenResponse)
+def login(data: services.LoginInput) -> services.TokenResponse:
+    return services.login(data)
+
+
+@app.post("/api/eval/token", response_model=services.TokenResponse)
+def eval_token(data: services.EvalTokenInput) -> services.TokenResponse:
+    return services.create_eval_token(data)
+
+
+@app.get("/api/profile", response_model=services.Profile)
+def get_profile(user_id: UserId) -> services.Profile:
+    return services.get_profile(user_id)
+
+
+@app.patch("/api/profile", response_model=services.Profile)
+def update_profile(data: services.ProfileUpdate, user_id: UserId) -> services.Profile:
+    return services.update_profile(user_id, data)

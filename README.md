@@ -9,7 +9,8 @@ application behavior follows ARCHITECTURE.md.
 2. `python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`
 3. If `.env` does not exist, copy `.env.example` to `.env`, then set `DATABASE_URL`
    for your local Postgres database on `localhost:5432`. Keep `.env` private;
-   it is ignored by Git. Do not overwrite an existing `.env`.
+   it is ignored by Git. Set `JWT_SECRET` to a private random value of at least
+   32 bytes. Do not overwrite an existing `.env`.
 4. Ensure the database named in `DATABASE_URL` exists. Apply the existing schema
    using the connection from `.env`:
 
@@ -26,9 +27,12 @@ application behavior follows ARCHITECTURE.md.
    PYTHON
    ```
 
-5. `python -m scripts.seed`
-6. `pytest -q`
-7. `uvicorn app.main:app --reload` and open <http://127.0.0.1:8000>.
+5. For an existing database created before T03, run `python -m scripts.migrate`
+   to add the profile address column while preserving users. This command is
+   idempotent and also works after applying the fresh schema.
+6. `python -m scripts.seed`
+7. `pytest -q`
+8. `uvicorn app.main:app --reload` and open <http://127.0.0.1:8000>.
 
 Run these commands from the repository root. Seeding and database tests load
 `.env`; CI supplies `DATABASE_URL` through its environment. Tests expect the
@@ -47,12 +51,45 @@ seed steps above. Do not start it while native Postgres occupies port 5432.
 
 ## Layout and CI
 
-- `app/main.py` serves the static scaffold in `app/static/index.html`.
-- `app/services.py`, `app/mcp_server.py`, and `app/genie.py` reserve the business
-  rules, thin MCP wrappers, and plain tool-calling loop respectively.
+- `app/main.py` serves the static page and thin auth/profile REST routes.
+- `app/services.py` holds auth and profile rules; `app/mcp_server.py` and
+  `app/genie.py` reserve the MCP wrappers and plain tool-calling loop.
 - `scripts/seed.py` and `db/schema.sql` contain the existing database setup.
 - `evals/run.py` reserves the evaluation harness for T11.
 - `.github/workflows/ci.yml` runs on pull requests and main pushes, provisions
   Postgres, applies the schema, seeds data, compiles Python, and runs pytest.
 
 No ordering, MCP, LLM, or evaluation features are implemented by this scaffold.
+
+## Authentication and profile API
+
+- `POST /api/signup`: JSON `email`, `password` (8–1024 characters), `city`,
+  and optional `address`, `diet`, `allergens`, `default_budget`; returns
+  `{"token": "..."}` with HTTP 201. Defaults are empty address/allergens,
+  `nonveg` diet, and no default budget. Duplicate emails return 409.
+- `POST /api/login`: JSON `email`, `password`; returns `{"token": "..."}`.
+- `GET /api/profile`: returns the current user's profile.
+- `PATCH /api/profile`: changes any of `address`, `city`, `diet`, `allergens`,
+  `default_budget`. Omitted fields stay unchanged; a null budget clears it.
+- `POST /api/eval/token`: no login required. JSON example:
+  `{"diet":"jain","allergens":["milk"],"city":"Mumbai","budget":500}`.
+  Every call creates a separate eval-only user and returns exactly
+  `{"token": "..."}`. All four input fields are required.
+
+Profile requests use `Authorization: Bearer <token>`. Tokens are signed with
+`JWT_SECRET` using HS256 and expire after 24 hours; passwords are salted and
+hashed with Argon2 via pwdlib. Identity comes exclusively from the verified
+token. Profile bodies reject extra fields, including user IDs and coordinates.
+Diet is `veg`, `jain`, `eggetarian`, or `nonveg`; budgets are integer rupees
+from 0 through 2,147,483,647 (the database storage limit). Allergen lists are stored as supplied for later menu/cart validation.
+
+Supported cities are Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, and Pune,
+exactly the cities in the dataset. All users in a city use the same fixed
+centre coordinates in `app/services.py`, including after a city change.
+Address text is descriptive only; no address geocoding is performed. This is
+a deliberate location simplification for the dataset and evaluation API.
+
+CI sets a dummy `JWT_SECRET` and never uses a real signing secret. Auth tests
+create disposable databases and cover signup/login, password hashing, profile
+isolation, validation, expired/tampered tokens, the eval contract, and upgrading
+an existing schema. As with seed tests, the local DB role needs `CREATEDB`.

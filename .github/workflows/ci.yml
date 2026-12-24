@@ -22,6 +22,7 @@ jobs:
           --health-interval 5s
           --health-retries 10
     env:
+      JWT_SECRET: ci-only-dummy-secret-not-for-production-123456
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/twiggy
     steps:
       - uses: actions/checkout@v7

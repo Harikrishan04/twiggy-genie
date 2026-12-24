@@ -4,6 +4,7 @@ CREATE TABLE users (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     email           TEXT UNIQUE,              -- nullable: eval tokens may not need email
     password_hash   TEXT,                     -- nullable for eval-token-only users
+    address         TEXT NOT NULL DEFAULT '',
     city            TEXT NOT NULL,
     address_lat     DOUBLE PRECISION NOT NULL, -- city centroid if not provided
     address_lng     DOUBLE PRECISION NOT NULL,
