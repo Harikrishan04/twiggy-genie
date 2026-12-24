@@ -11,7 +11,7 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
 - [x] **T01 — repo scaffold & CI** `task/t01-scaffold` — `done`
   Python layout from AGENTS.md, pytest CI on PR,
   `.env.example`, docker-compose for local Postgres. No feature code.
-- [ ] **T02 — DB schema + seed script** `task/t02-schema-seed` — `review` (needs T01)
+- [x] **T02 — DB schema + seed script** `task/t02-schema-seed` — `done` (needs T01)
   `db/schema.sql` as in the repo. Seed script loads
   `restaurants.json` / `dishes.json` verbatim, preserves ids. Idempotent
   (safe to re-run).
