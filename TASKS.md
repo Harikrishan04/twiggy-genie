@@ -21,7 +21,7 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
 
 ## Day 2 — commerce core (parallel once T03 lands)
 
-- [ ] **T04 — restaurants & menu endpoints** `task/t04-restaurants` — `in_progress` (needs T02)
+- [ ] **T04 — restaurants & menu endpoints** `task/t04-restaurants` — `review` (needs T02)
   `search_restaurants` (cuisine/veg/price/rating/ETA filters), `get_menu`,
   closed-restaurant exclusion, ETA calc (ARCHITECTURE.md, ETA).
 - [ ] **T05 — cart endpoints + guardrails** `task/t05-cart` (needs T03, T04)
