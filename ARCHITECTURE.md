@@ -59,7 +59,8 @@ Restaurant ETA uses the fixed city centres above and documented factors in
 `app/services.py` (minutes per kilometre): Bengaluru 4.0, Chennai 3.5, Delhi
 3.0, Hyderabad 3.5, Mumbai 4.0, Pune 3.5. Travel is rounded to the nearest
 minute. The restaurant prep component is the shortest `prep_minutes` among
-that restaurant's dishes visible to the user after diet and allergen filtering;
+that restaurant's eligible dishes after diet and allergen filtering, before
+the response cap;
 search applies the same dish filters (including max price/veg) when those are
 provided. Thus ETA represents the quickest eligible dish, not a restaurant-wide
 average. Search orders by rating descending then restaurant id ascending and
