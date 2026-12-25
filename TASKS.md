@@ -27,14 +27,14 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
 - [ ] **T05 — cart endpoints + guardrails** `task/t05-cart` (needs T03, T04) — `done`
   `add_to_cart`, `view_cart`, allergen/diet re-validation on every add
   (ARCHITECTURE.md, Order rules).
-- [ ] **T06 — preview/place/track/cancel + confirmation-id + simulator** — `in_progress`
+- [ ] **T06 — preview/place/track/cancel + confirmation-id + simulator** — `done`
   `task/t06-order-lifecycle` (needs T05)
   The confirmation-id flow (ARCHITECTURE.md, Consent), lifecycle state machine,
   timer-driven status simulator, >₹2000 reconfirm flag.
 
 ## Day 3 — MCP surface + agent skeleton
 
-- [ ] **T07 — MCP server, all 8 tools** `task/t07-mcp-server` (needs T06)
+- [ ] **T07 — MCP server, all 8 tools** `task/t07-mcp-server` (needs T06) — `in_progress`
   Typed schemas, bearer auth middleware, tool-error shapes, verified against
   MCP Inspector. `description` is never returned by any tool; test that
   all 8 injected restaurants leak no text.
