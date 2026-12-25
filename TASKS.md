@@ -24,7 +24,7 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
 - [x] **T04 — restaurants & menu endpoints** `task/t04-restaurants` — `done` (needs T02)
   `search_restaurants` (cuisine/veg/price/rating/ETA filters), `get_menu`,
   closed-restaurant exclusion, ETA calc (ARCHITECTURE.md, ETA).
-- [ ] **T05 — cart endpoints + guardrails** `task/t05-cart` (needs T03, T04)
+- [ ] **T05 — cart endpoints + guardrails** `task/t05-cart` (needs T03, T04) — `in_progress`
   `add_to_cart`, `view_cart`, allergen/diet re-validation on every add
   (ARCHITECTURE.md, Order rules).
 - [ ] **T06 — preview/place/track/cancel + confirmation-id + simulator**
