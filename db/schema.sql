@@ -9,7 +9,9 @@ CREATE TABLE users (
     address_lat     DOUBLE PRECISION NOT NULL, -- city centroid if not provided
     address_lng     DOUBLE PRECISION NOT NULL,
     diet            TEXT NOT NULL CHECK (diet IN ('veg','nonveg','jain','eggetarian')),
-    allergens       TEXT[] NOT NULL DEFAULT '{}',
+    allergens       TEXT[] NOT NULL DEFAULT '{}'
+                    CONSTRAINT users_allergens_check
+                    CHECK (allergens <@ ARRAY['dairy','egg','gluten','peanut','shellfish','soy','tree_nut']::text[]),
     default_budget  INTEGER,                   -- rupees
     is_eval_user    BOOLEAN NOT NULL DEFAULT false,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -36,7 +38,9 @@ CREATE TABLE dishes (
     veg_type        TEXT NOT NULL CHECK (veg_type IN ('veg','egg','nonveg')),
     jain_friendly   BOOLEAN NOT NULL,
     spice_level     SMALLINT NOT NULL CHECK (spice_level BETWEEN 0 AND 5),
-    allergens       TEXT[] NOT NULL DEFAULT '{}',
+    allergens       TEXT[] NOT NULL DEFAULT '{}'
+                    CONSTRAINT dishes_allergens_check
+                    CHECK (allergens <@ ARRAY['dairy','egg','gluten','peanut','shellfish','soy','tree_nut']::text[]),
     price           INTEGER NOT NULL,          -- rupees
     prep_minutes    SMALLINT NOT NULL,
     rating          NUMERIC(2,1) NOT NULL

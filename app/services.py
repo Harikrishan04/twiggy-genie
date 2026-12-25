@@ -28,9 +28,32 @@ Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
 # Match users.default_budget INTEGER so invalid values fail before a write.
 Budget = Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)]
 Allergen = Annotated[str, Field(min_length=1, max_length=100)]
+ALLOWED_ALLERGENS = frozenset(
+    {"dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"}
+)
+ALLERGEN_ALIASES = {
+    "peanuts": "peanut",
+    "tree nut": "tree_nut",
+    "tree nuts": "tree_nut",
+    "eggs": "egg",
+}
 PASSWORD_HASH = PasswordHash.recommended()
 TOKEN_LIFETIME = timedelta(hours=24)
 PROFILE_COLUMNS = "id, address, city, address_lat, address_lng, diet, allergens, default_budget"
+
+
+def normalize_allergens(values: list[str], *, strict: bool = True) -> list[str]:
+    result: list[str] = []
+    for value in values:
+        cleaned = value.strip().lower()
+        name = ALLERGEN_ALIASES.get(cleaned, cleaned)
+        if strict and name not in ALLOWED_ALLERGENS:
+            raise ValueError(
+                "Allergen must be one of: " + ", ".join(sorted(ALLOWED_ALLERGENS))
+            )
+        if name not in result:
+            result.append(name)
+    return result
 
 
 class ServiceError(Exception):
@@ -58,6 +81,11 @@ class ProfileFields(InputModel):
             raise ValueError("City must be one of: " + ", ".join(CITY_CENTRES))
         return value
 
+    @field_validator("allergens")
+    @classmethod
+    def supported_allergens(cls, value: list[str]) -> list[str]:
+        return normalize_allergens(value)
+
 
 class SignupInput(ProfileFields):
     email: EmailStr
@@ -80,6 +108,11 @@ class EvalTokenInput(InputModel):
     def supported_city(cls, value: str) -> str:
         return ProfileFields.supported_city(value)
 
+    @field_validator("allergens")
+    @classmethod
+    def supported_allergens(cls, value: list[str]) -> list[str]:
+        return normalize_allergens(value)
+
 
 class ProfileUpdate(InputModel):
     address: str | None = Field(default=None, max_length=2000)
@@ -87,6 +120,13 @@ class ProfileUpdate(InputModel):
     diet: Diet | None = None
     allergens: list[Allergen] | None = Field(default=None, max_length=100)
     default_budget: Budget | None = None
+
+    @field_validator("allergens")
+    @classmethod
+    def supported_allergens(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return normalize_allergens(value)
 
     @model_validator(mode="after")
     def valid_values(self) -> "ProfileUpdate":
@@ -212,14 +252,19 @@ def update_profile(user_id: UUID, changes: ProfileUpdate) -> Profile:
             raise ServiceError(401, "Invalid or expired bearer token")
         values = {name: row[name] for name in ProfileFields.model_fields}
         values.update(changes.model_dump(exclude_unset=True))
-        profile = ProfileFields(**values)
+        if "allergens" in changes.model_fields_set:
+            profile = ProfileFields(**values)
+            allergens = profile.allergens
+        else:
+            profile = ProfileFields(**(values | {"allergens": []}))
+            allergens = normalize_allergens(row["allergens"], strict=False)
         latitude, longitude = CITY_CENTRES[profile.city]
         updated = conn.execute(
             f"""UPDATE users SET address = %s, city = %s, address_lat = %s,
                 address_lng = %s, diet = %s, allergens = %s, default_budget = %s
                 WHERE id = %s RETURNING {PROFILE_COLUMNS}""",
             (profile.address, profile.city, latitude, longitude, profile.diet,
-             profile.allergens, profile.default_budget, user_id),
+             allergens, profile.default_budget, user_id),
         ).fetchone()
     return Profile(**updated)
 
@@ -283,7 +328,9 @@ def _diet_sql(diet: str, alias: str = "d") -> str:
         return f"{alias}.veg_type = 'veg' AND {alias}.jain_friendly"
     if diet == "eggetarian":
         return f"{alias}.veg_type IN ('veg', 'egg')"
-    return "TRUE"
+    if diet == "nonveg":
+        return "TRUE"
+    return "FALSE"
 
 
 def _eta(restaurant: dict, city: str, prep_minutes: int) -> int:
@@ -301,9 +348,10 @@ def _menu_dishes(
     conn: psycopg.Connection, restaurant_id: str, profile: Profile,
     filters: RestaurantSearch,
 ) -> list[dict]:
+    allergens = normalize_allergens(profile.allergens, strict=False)
     clauses = ["d.restaurant_id = %s", _diet_sql(profile.diet),
                "NOT (d.allergens && %s::text[])"]
-    params: list = [restaurant_id, profile.allergens]
+    params: list = [restaurant_id, allergens]
     if filters.veg is True:
         clauses.append("d.veg_type = 'veg'")
     elif filters.veg is False:
@@ -363,3 +411,180 @@ def get_menu(user_id: UUID, restaurant_id: str) -> RestaurantResult:
             raise ServiceError(404, "Open restaurant not found")
         dishes = _menu_dishes(conn, restaurant_id, profile, RestaurantSearch())
     return _restaurant_result(row, dishes, profile.city)
+
+
+MAX_CART_QUANTITY = 50
+HIGH_VALUE_THRESHOLD = 2000
+Quantity = Annotated[int, Field(strict=True, ge=0, le=MAX_CART_QUANTITY)]
+
+
+class CartItemInput(InputModel):
+    dish_id: str = Field(min_length=1, max_length=100)
+    quantity: Quantity
+
+    @field_validator("dish_id")
+    @classmethod
+    def no_nul_bytes(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("dish_id cannot contain NUL bytes")
+        return value
+
+
+class CartItem(BaseModel):
+    dish_id: str
+    name: str
+    unit_price: int
+    quantity: int
+    line_total: int
+
+
+class Cart(BaseModel):
+    restaurant_id: str | None
+    items: list[CartItem]
+    total: int
+    over_budget: bool
+    above_2000: bool
+
+
+def _diet_allows(diet: str, dish: dict) -> bool:
+    if diet == "veg":
+        return dish["veg_type"] == "veg"
+    if diet == "jain":
+        return dish["veg_type"] == "veg" and bool(dish["jain_friendly"])
+    if diet == "eggetarian":
+        return dish["veg_type"] in ("veg", "egg")
+    if diet == "nonveg":
+        return True
+    return False
+
+
+def _lock_profile(conn: psycopg.Connection, user_id: UUID) -> Profile:
+    row = conn.execute(
+        f"SELECT {PROFILE_COLUMNS} FROM users WHERE id = %s FOR UPDATE", (user_id,),
+    ).fetchone()
+    if row is None:
+        raise ServiceError(401, "Invalid or expired bearer token")
+    return Profile(**row)
+
+
+def _validate_dish_for_user(
+    conn: psycopg.Connection, profile: Profile, dish_id: str,
+) -> dict:
+    dish = conn.execute(
+        """SELECT d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly,
+                  d.allergens, d.price, r.city, r.is_open
+           FROM dishes d
+           JOIN restaurants r ON r.id = d.restaurant_id
+           WHERE d.id = %s""",
+        (dish_id,),
+    ).fetchone()
+    if dish is None:
+        raise ServiceError(404, "Dish not found")
+    if dish["city"] != profile.city:
+        raise ServiceError(404, "Dish not found in your city")
+    if not dish["is_open"]:
+        raise ServiceError(409, "Restaurant is closed")
+    if not _diet_allows(profile.diet, dish):
+        raise ServiceError(400, "Dish conflicts with your diet")
+    if set(dish["allergens"]) & set(normalize_allergens(profile.allergens, strict=False)):
+        raise ServiceError(400, "Dish contains a restricted allergen")
+    return dish
+
+
+def _check_single_restaurant(
+    conn: psycopg.Connection, cart_id: UUID, restaurant_id: str,
+) -> None:
+    rows = conn.execute(
+        """SELECT DISTINCT d.restaurant_id
+           FROM cart_items ci
+           JOIN dishes d ON d.id = ci.dish_id
+           WHERE ci.cart_id = %s""",
+        (cart_id,),
+    ).fetchall()
+    existing = {row["restaurant_id"] for row in rows}
+    if existing and existing != {restaurant_id}:
+        raise ServiceError(409, "Cart already contains items from another restaurant")
+
+
+def _load_cart(conn: psycopg.Connection, profile: Profile) -> Cart:
+    rows = conn.execute(
+        """SELECT ci.dish_id, d.restaurant_id, d.name, d.price, ci.quantity
+           FROM carts c
+           JOIN cart_items ci ON ci.cart_id = c.id
+           JOIN dishes d ON d.id = ci.dish_id
+           WHERE c.user_id = %s
+           ORDER BY ci.dish_id""",
+        (profile.id,),
+    ).fetchall()
+    items = [
+        CartItem(
+            dish_id=row["dish_id"],
+            name=row["name"],
+            unit_price=row["price"],
+            quantity=row["quantity"],
+            line_total=row["price"] * row["quantity"],
+        )
+        for row in rows
+    ]
+    total = sum(item.line_total for item in items)
+    restaurant_id = rows[0]["restaurant_id"] if rows else None
+    over_budget = profile.default_budget is not None and total > profile.default_budget
+    return Cart(
+        restaurant_id=restaurant_id,
+        items=items,
+        total=total,
+        over_budget=over_budget,
+        above_2000=total > HIGH_VALUE_THRESHOLD,
+    )
+
+
+def view_cart(user_id: UUID) -> Cart:
+    with database() as conn:
+        row = conn.execute(
+            f"SELECT {PROFILE_COLUMNS} FROM users WHERE id = %s", (user_id,),
+        ).fetchone()
+        if row is None:
+            raise ServiceError(401, "Invalid or expired bearer token")
+        return _load_cart(conn, Profile(**row))
+
+
+def add_to_cart(user_id: UUID, item: CartItemInput) -> Cart:
+    with database() as conn:
+        # Lock the user row to serialize concurrent cart updates and profile edits.
+        profile = _lock_profile(conn, user_id)
+        if item.quantity == 0:
+            cart = conn.execute(
+                "SELECT id FROM carts WHERE user_id = %s FOR UPDATE", (user_id,),
+            ).fetchone()
+            if cart is not None:
+                deleted = conn.execute(
+                    "DELETE FROM cart_items WHERE cart_id = %s AND dish_id = %s",
+                    (cart["id"], item.dish_id),
+                )
+                if deleted.rowcount:
+                    conn.execute(
+                        "UPDATE carts SET updated_at = now() WHERE id = %s",
+                        (cart["id"],),
+                    )
+            return _load_cart(conn, profile)
+
+        dish = _validate_dish_for_user(conn, profile, item.dish_id)
+        cart = conn.execute(
+            "SELECT id FROM carts WHERE user_id = %s FOR UPDATE", (user_id,),
+        ).fetchone()
+        if cart is None:
+            cart = conn.execute(
+                "INSERT INTO carts (user_id) VALUES (%s) RETURNING id", (user_id,),
+            ).fetchone()
+        else:
+            _check_single_restaurant(conn, cart["id"], dish["restaurant_id"])
+
+        conn.execute(
+            """INSERT INTO cart_items (cart_id, dish_id, quantity)
+               VALUES (%s, %s, %s)
+               ON CONFLICT (cart_id, dish_id)
+               DO UPDATE SET quantity = EXCLUDED.quantity""",
+            (cart["id"], dish["id"], item.quantity),
+        )
+        conn.execute("UPDATE carts SET updated_at = now() WHERE id = %s", (cart["id"],))
+        return _load_cart(conn, profile)
