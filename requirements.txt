@@ -1,6 +1,6 @@
 fastapi
 uvicorn[standard]
-mcp
+mcp==2.4.1
 psycopg[binary]
 pydantic
 openai

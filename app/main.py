@@ -1,5 +1,7 @@
 """FastAPI entry point. Business rules live in services."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
@@ -7,10 +9,28 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.routing import Route
 
 from app import services
+from app.mcp_server import MCPMount, build_mcp_app
 
-app = FastAPI(title="Twiggy Genie")
+mcp_mount = MCPMount()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    mcp_server, mcp_asgi = build_mcp_app()
+    mcp_mount.asgi = mcp_asgi
+    app.state.mcp_server = mcp_server
+    try:
+        async with mcp_server.session_manager.run():
+            yield
+    finally:
+        mcp_mount.asgi = None
+
+
+app = FastAPI(title="Twiggy Genie", lifespan=lifespan)
+app.router.routes.append(Route("/mcp", endpoint=mcp_mount, name="mcp", include_in_schema=False))
 INDEX_PATH = Path(__file__).parent / "static" / "index.html"
 bearer = HTTPBearer(auto_error=False)
 
