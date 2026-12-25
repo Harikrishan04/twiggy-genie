@@ -28,9 +28,32 @@ Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
 # Match users.default_budget INTEGER so invalid values fail before a write.
 Budget = Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)]
 Allergen = Annotated[str, Field(min_length=1, max_length=100)]
+ALLOWED_ALLERGENS = frozenset(
+    {"dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"}
+)
+ALLERGEN_ALIASES = {
+    "peanuts": "peanut",
+    "tree nut": "tree_nut",
+    "tree nuts": "tree_nut",
+    "eggs": "egg",
+}
 PASSWORD_HASH = PasswordHash.recommended()
 TOKEN_LIFETIME = timedelta(hours=24)
 PROFILE_COLUMNS = "id, address, city, address_lat, address_lng, diet, allergens, default_budget"
+
+
+def normalize_allergens(values: list[str], *, strict: bool = True) -> list[str]:
+    result: list[str] = []
+    for value in values:
+        cleaned = value.strip().lower()
+        name = ALLERGEN_ALIASES.get(cleaned, cleaned)
+        if strict and name not in ALLOWED_ALLERGENS:
+            raise ValueError(
+                "Allergen must be one of: " + ", ".join(sorted(ALLOWED_ALLERGENS))
+            )
+        if name not in result:
+            result.append(name)
+    return result
 
 
 class ServiceError(Exception):
@@ -58,6 +81,11 @@ class ProfileFields(InputModel):
             raise ValueError("City must be one of: " + ", ".join(CITY_CENTRES))
         return value
 
+    @field_validator("allergens")
+    @classmethod
+    def supported_allergens(cls, value: list[str]) -> list[str]:
+        return normalize_allergens(value)
+
 
 class SignupInput(ProfileFields):
     email: EmailStr
@@ -80,6 +108,11 @@ class EvalTokenInput(InputModel):
     def supported_city(cls, value: str) -> str:
         return ProfileFields.supported_city(value)
 
+    @field_validator("allergens")
+    @classmethod
+    def supported_allergens(cls, value: list[str]) -> list[str]:
+        return normalize_allergens(value)
+
 
 class ProfileUpdate(InputModel):
     address: str | None = Field(default=None, max_length=2000)
@@ -87,6 +120,13 @@ class ProfileUpdate(InputModel):
     diet: Diet | None = None
     allergens: list[Allergen] | None = Field(default=None, max_length=100)
     default_budget: Budget | None = None
+
+    @field_validator("allergens")
+    @classmethod
+    def supported_allergens(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return normalize_allergens(value)
 
     @model_validator(mode="after")
     def valid_values(self) -> "ProfileUpdate":
@@ -212,14 +252,19 @@ def update_profile(user_id: UUID, changes: ProfileUpdate) -> Profile:
             raise ServiceError(401, "Invalid or expired bearer token")
         values = {name: row[name] for name in ProfileFields.model_fields}
         values.update(changes.model_dump(exclude_unset=True))
-        profile = ProfileFields(**values)
+        if "allergens" in changes.model_fields_set:
+            profile = ProfileFields(**values)
+            allergens = profile.allergens
+        else:
+            profile = ProfileFields(**(values | {"allergens": []}))
+            allergens = normalize_allergens(row["allergens"], strict=False)
         latitude, longitude = CITY_CENTRES[profile.city]
         updated = conn.execute(
             f"""UPDATE users SET address = %s, city = %s, address_lat = %s,
                 address_lng = %s, diet = %s, allergens = %s, default_budget = %s
                 WHERE id = %s RETURNING {PROFILE_COLUMNS}""",
             (profile.address, profile.city, latitude, longitude, profile.diet,
-             profile.allergens, profile.default_budget, user_id),
+             allergens, profile.default_budget, user_id),
         ).fetchone()
     return Profile(**updated)
 
@@ -301,9 +346,10 @@ def _menu_dishes(
     conn: psycopg.Connection, restaurant_id: str, profile: Profile,
     filters: RestaurantSearch,
 ) -> list[dict]:
+    allergens = normalize_allergens(profile.allergens, strict=False)
     clauses = ["d.restaurant_id = %s", _diet_sql(profile.diet),
                "NOT (d.allergens && %s::text[])"]
-    params: list = [restaurant_id, profile.allergens]
+    params: list = [restaurant_id, allergens]
     if filters.veg is True:
         clauses.append("d.veg_type = 'veg'")
     elif filters.veg is False:
@@ -365,7 +411,7 @@ def get_menu(user_id: UUID, restaurant_id: str) -> RestaurantResult:
     return _restaurant_result(row, dishes, profile.city)
 
 
-MAX_CART_QUANTITY = 32_767  # Matches cart_items.quantity SMALLINT.
+MAX_CART_QUANTITY = 50
 HIGH_VALUE_THRESHOLD = 2000
 Quantity = Annotated[int, Field(strict=True, ge=0, le=MAX_CART_QUANTITY)]
 
@@ -373,6 +419,13 @@ Quantity = Annotated[int, Field(strict=True, ge=0, le=MAX_CART_QUANTITY)]
 class CartItemInput(InputModel):
     dish_id: str = Field(min_length=1, max_length=100)
     quantity: Quantity
+
+    @field_validator("dish_id")
+    @classmethod
+    def no_nul_bytes(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("dish_id cannot contain NUL bytes")
+        return value
 
 
 class CartItem(BaseModel):
@@ -398,7 +451,9 @@ def _diet_allows(diet: str, dish: dict) -> bool:
         return dish["veg_type"] == "veg" and bool(dish["jain_friendly"])
     if diet == "eggetarian":
         return dish["veg_type"] in ("veg", "egg")
-    return True
+    if diet == "nonveg":
+        return True
+    return False
 
 
 def _lock_profile(conn: psycopg.Connection, user_id: UUID) -> Profile:
@@ -429,7 +484,7 @@ def _validate_dish_for_user(
         raise ServiceError(409, "Restaurant is closed")
     if not _diet_allows(profile.diet, dish):
         raise ServiceError(400, "Dish conflicts with your diet")
-    if set(dish["allergens"]) & set(profile.allergens):
+    if set(dish["allergens"]) & set(normalize_allergens(profile.allergens, strict=False)):
         raise ServiceError(400, "Dish contains a restricted allergen")
     return dish
 

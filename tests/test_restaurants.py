@@ -30,7 +30,7 @@ def catalog(auth_database: str) -> None:
                 variants += [('veg', 'veg', False, [], 150, 20),
                              ('jain', 'veg', True, [], 100, 15),
                              ('egg', 'egg', True, [], 200, 10),
-                             ('milk', 'veg', True, ['milk'], 50, 1)]
+                             ('dairy', 'veg', True, ['dairy'], 50, 1)]
             for suffix, diet, jain, allergens, price, prep in variants:
                 conn.execute(
                     "INSERT INTO dishes VALUES (%s,%s,%s,%s,%s,1,%s,%s,%s,4.5)",
@@ -39,7 +39,7 @@ def catalog(auth_database: str) -> None:
 
 
 def headers(client: TestClient, **changes: object) -> dict[str, str]:
-    return bearer(eval_token(client, diet='nonveg', allergens=['milk'], **changes))
+    return bearer(eval_token(client, diet='nonveg', allergens=['dairy'], **changes))
 
 
 @pytest.mark.parametrize('diet,expected', [
@@ -48,7 +48,7 @@ def headers(client: TestClient, **changes: object) -> dict[str, str]:
     ('nonveg', {'veg', 'jain', 'egg', 'meat'}),
 ])
 def test_profile_diet_and_allergens_apply_to_search_and_menu(client, catalog, diet, expected):
-    auth = bearer(eval_token(client, diet=diet, allergens=['milk']))
+    auth = bearer(eval_token(client, diet=diet, allergens=['dairy']))
     menu = client.get('/api/restaurants/near/menu', headers=auth)
     assert menu.status_code == 200
     assert {d['name'] for d in menu.json()['dishes']} == expected
@@ -138,3 +138,30 @@ def test_result_caps_and_prep_include_dishes_beyond_menu_cap(client, catalog, au
     result = client.get('/api/restaurants/near/menu', headers=headers(client)).json()
     assert len(result['dishes']) == services.MAX_MENU_DISHES
     assert result['eta_minutes'] == 1
+
+
+def test_stored_unnormalized_profile_allergens_filter_menus(client, catalog, auth_database):
+    with psycopg.connect(auth_database) as conn:
+        conn.execute(
+            "INSERT INTO dishes VALUES ('near-peanut','near','peanut','veg',true,0,'{peanut}',40,2,4.5)"
+        )
+        conn.execute(
+            "INSERT INTO dishes VALUES ('near-treenut','near','treenut','veg',true,0,'{tree_nut}',40,2,4.5)"
+        )
+        conn.execute(
+            "INSERT INTO dishes VALUES ('near-egg-all','near','egg-all','egg',true,0,'{egg}',40,2,4.5)"
+        )
+    auth = headers(client, allergens=[])
+    user_id = client.get('/api/profile', headers=auth).json()['id']
+    with psycopg.connect(auth_database) as conn:
+        conn.execute(
+            "UPDATE users SET allergens = %s WHERE id = %s",
+            (['  Peanuts ', 'Tree Nuts', 'EGGS'], user_id),
+        )
+    menu = client.get('/api/restaurants/near/menu', headers=auth)
+    assert menu.status_code == 200
+    names = {d['name'] for d in menu.json()['dishes']}
+    assert 'peanut' not in names
+    assert 'treenut' not in names
+    assert 'egg-all' not in names
+    assert 'dairy' in names

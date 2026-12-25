@@ -30,7 +30,10 @@ def cart_catalog(auth_database: str) -> None:
             ("r1-jain", "r1", "jain dish", "veg", True, [], 100),
             ("r1-egg", "r1", "egg dish", "egg", True, [], 200),
             ("r1-meat", "r1", "meat dish", "nonveg", False, [], 300),
-            ("r1-milk", "r1", "milk dish", "veg", True, ["milk"], 120),
+            ("r1-dairy", "r1", "dairy dish", "veg", True, ["dairy"], 120),
+            ("r1-peanut", "r1", "peanut dish", "veg", True, ["peanut"], 120),
+            ("r1-treenut", "r1", "treenut dish", "veg", True, ["tree_nut"], 120),
+            ("r1-200", "r1", "two hundred", "veg", True, [], 200),
             ("r1-re", "r1", "single rupee", "veg", True, [], 1),
             ("r2-veg", "r2", "other veg dish", "veg", True, [], 180),
             ("closed-veg", "closed", "closed dish", "veg", True, [], 100),
@@ -44,7 +47,7 @@ def cart_catalog(auth_database: str) -> None:
 
 
 def _auth(client: TestClient, **changes: object) -> dict[str, str]:
-    defaults = {"city": "Mumbai", "diet": "nonveg", "allergens": ["milk"], "budget": 500}
+    defaults = {"city": "Mumbai", "diet": "nonveg", "allergens": ["dairy"], "budget": 500}
     return bearer(eval_token(client, **(defaults | changes)))
 
 
@@ -123,12 +126,12 @@ def test_add_sets_quantity_and_zero_removes(client: TestClient, cart_catalog: No
 
 def test_budget_and_above_2000_boundaries(client: TestClient, cart_catalog: None) -> None:
     headers = _auth(client, budget=2000)
-    at_limit = client.post("/api/cart/items", headers=headers, json={"dish_id": "r1-re", "quantity": 2000}).json()
+    at_limit = client.post("/api/cart/items", headers=headers, json={"dish_id": "r1-200", "quantity": 10}).json()
     assert at_limit["total"] == 2000
     assert at_limit["over_budget"] is False
     assert at_limit["above_2000"] is False
 
-    above = client.post("/api/cart/items", headers=headers, json={"dish_id": "r1-re", "quantity": 2001}).json()
+    above = client.post("/api/cart/items", headers=headers, json={"dish_id": "r1-re", "quantity": 1}).json()
     assert above["total"] == 2001
     assert above["over_budget"] is True
     assert above["above_2000"] is True
@@ -168,13 +171,13 @@ def test_diet_guardrails_leave_cart_unchanged(
 def test_allergen_closed_unknown_other_city_and_second_restaurant_rejected(
     client: TestClient, cart_catalog: None,
 ) -> None:
-    headers = _auth(client, diet="nonveg", allergens=["milk"])
+    headers = _auth(client, diet="nonveg", allergens=["dairy"])
     seed = client.post("/api/cart/items", headers=headers, json={"dish_id": "r1-jain", "quantity": 1})
     assert seed.status_code == 200
     before = seed.json()
 
     cases = [
-        ("r1-milk", 400),     # allergen conflict
+        ("r1-dairy", 400),    # allergen conflict
         ("closed-veg", 409),  # closed restaurant
         ("missing-dish", 404),  # unknown dish
         ("delhi-veg", 404),   # other-city dish
@@ -212,9 +215,11 @@ def test_restaurant_closing_after_add_blocks_updates_but_allows_removal(
     {"dish_id": "r1-jain", "quantity": True},
     {"dish_id": "r1-jain", "quantity": False},
     {"dish_id": "r1-jain", "quantity": "1"},
-    {"dish_id": "r1-jain", "quantity": 32768},
+    {"dish_id": "r1-jain", "quantity": 51},
     {"dish_id": "r1-jain"},
     {"dish_id": "", "quantity": 1},
+    {"dish_id": "r1-\x00jain", "quantity": 1},
+    {"dish_id": "\x00", "quantity": 0},
     {"dish_id": "r1-jain", "quantity": 1, "price": 0},
 ])
 def test_invalid_inputs_leave_cart_unchanged(
@@ -331,3 +336,43 @@ def test_concurrent_add_and_profile_restriction_serialize_without_deadlock(
         assert cart["items"] == []
     else:
         assert [item["dish_id"] for item in cart["items"]] == ["r1-meat"]
+
+
+def test_quantity_cap_accepts_50_and_rejects_51(client: TestClient, cart_catalog: None) -> None:
+    headers = _auth(client, budget=100)
+    at_cap = client.post("/api/cart/items", headers=headers, json={"dish_id": "r1-re", "quantity": 50})
+    assert at_cap.status_code == 200
+    assert at_cap.json()["items"][0]["quantity"] == 50
+    over_cap = client.post("/api/cart/items", headers=headers, json={"dish_id": "r1-re", "quantity": 51})
+    assert over_cap.status_code == 422
+    assert client.get("/api/cart", headers=headers).json() == at_cap.json()
+
+
+def test_stored_unnormalized_profile_allergens_blocked_in_cart(
+    client: TestClient, cart_catalog: None, auth_database: str,
+) -> None:
+    headers = _auth(client, diet="nonveg", allergens=[])
+    user_id = _user_id(client, headers)
+    with psycopg.connect(auth_database) as conn:
+        conn.execute(
+            "UPDATE users SET allergens = %s WHERE id = %s",
+            (["  Peanuts ", "Tree Nut", "EGGS"], user_id),
+        )
+    for dish_id in ("r1-peanut", "r1-treenut"):
+        response = client.post("/api/cart/items", headers=headers, json={"dish_id": dish_id, "quantity": 1})
+        assert response.status_code == 400
+    assert client.get("/api/cart", headers=headers).json()["items"] == []
+
+    # Updating an unrelated profile field works without crashing on stored unnormalized values.
+    updated = client.patch("/api/profile", headers=headers, json={"diet": "veg"})
+    assert updated.status_code == 200
+    assert updated.json()["allergens"] == ["peanut", "tree_nut", "egg"]
+
+
+def test_diet_allows_rejects_unknown_diet() -> None:
+    veg_dish = {"veg_type": "veg", "jain_friendly": True}
+    meat_dish = {"veg_type": "nonveg", "jain_friendly": False}
+    for unknown in ("vegan", "unknown", ""):
+        assert services._diet_allows(unknown, veg_dish) is False
+        assert services._diet_allows(unknown, meat_dish) is False
+    assert services._diet_allows("nonveg", meat_dish) is True

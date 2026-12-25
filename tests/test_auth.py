@@ -24,7 +24,7 @@ EVAL_INPUT = {"diet": "veg", "allergens": ["peanuts"], "city": "Mumbai", "budget
 SIGNUP_INPUT = {
     "email": "person@example.com", "password": "long-enough-password",
     "address": "Flat 5, Example Road", "city": "Delhi", "diet": "jain",
-    "allergens": ["milk"], "default_budget": 700,
+    "allergens": ["dairy"], "default_budget": 700,
 }
 
 
@@ -73,7 +73,7 @@ def test_eval_contract_creates_fresh_users_without_login(client: TestClient, aut
         assert claims["exp"] - claims["iat"] == 24 * 60 * 60
         assert profile == {
             "id": profile["id"], "address": "", "city": "Mumbai", "diet": "veg",
-            "allergens": ["peanuts"], "default_budget": 500,
+            "allergens": ["peanut"], "default_budget": 500,
             "address_lat": 19.0760, "address_lng": 72.8777,
         }
     with psycopg.connect(auth_database) as conn:
@@ -183,6 +183,7 @@ def test_profile_requires_bearer_token(client: TestClient) -> None:
 @pytest.mark.parametrize("changes", [
     {"diet": "vegan"}, {"city": "London"}, {"budget": -1}, {"budget": 1.5},
     {"budget": True}, {"budget": 2_147_483_648}, {"allergens": "peanuts"}, {"allergens": [""]},
+    {"allergens": ["milk"]}, {"allergens": ["   "]}, {"allergens": ["nuts"]},
     {"user_id": str(uuid4())}, {"address_lat": 1.0},
 ])
 def test_invalid_eval_input_does_not_create_user(client: TestClient, auth_database: str, changes: dict) -> None:
@@ -195,7 +196,8 @@ def test_invalid_eval_input_does_not_create_user(client: TestClient, auth_databa
 @pytest.mark.parametrize("changes", [
     {"city": "London"}, {"city": None}, {"diet": "vegan"}, {"diet": None},
     {"default_budget": -1}, {"default_budget": True}, {"default_budget": 2_147_483_648}, {"allergens": None},
-    {"allergens": [""]}, {"address": None}, {"address_lat": 0},
+    {"allergens": [""]}, {"allergens": ["milk"]}, {"allergens": ["   "]},
+    {"address": None}, {"address_lat": 0},
 ])
 def test_invalid_profile_edits_are_atomic(client: TestClient, changes: dict) -> None:
     headers = bearer(eval_token(client))
@@ -249,3 +251,28 @@ def test_supported_budget_boundaries_round_trip(client: TestClient, budget: int)
     assert updated.status_code == 200
     assert updated.json()["default_budget"] == budget
     assert client.get("/api/profile", headers=headers).json()["default_budget"] == budget
+
+
+def test_allergen_normalization_across_auth_endpoints(client: TestClient, auth_database: str) -> None:
+    raw = ["  Peanuts ", "tree nut", "Tree Nuts", "EGGS", "DAIRY", "peanuts"]
+    expected = ["peanut", "tree_nut", "egg", "dairy"]
+
+    eval_headers = bearer(eval_token(client, allergens=raw))
+    assert client.get("/api/profile", headers=eval_headers).json()["allergens"] == expected
+
+    signup = client.post("/api/signup", json=SIGNUP_INPUT | {"allergens": raw})
+    assert signup.status_code == 201
+    signup_headers = bearer(signup.json()["token"])
+    assert client.get("/api/profile", headers=signup_headers).json()["allergens"] == expected
+
+    updated = client.patch("/api/profile", headers=signup_headers, json={"allergens": ["  Eggs ", "Tree Nut"]})
+    assert updated.status_code == 200
+    assert updated.json()["allergens"] == ["egg", "tree_nut"]
+
+    bad_signup = client.post(
+        "/api/signup",
+        json=SIGNUP_INPUT | {"email": "bad@example.com", "allergens": ["milk"]},
+    )
+    assert bad_signup.status_code == 422
+    with psycopg.connect(auth_database) as conn:
+        assert conn.execute("SELECT count(*) FROM users WHERE email = 'bad@example.com'").fetchone()[0] == 0
