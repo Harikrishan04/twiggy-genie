@@ -39,7 +39,7 @@ def catalog(auth_database: str) -> None:
 
 
 def headers(client: TestClient, **changes: object) -> dict[str, str]:
-    return bearer(eval_token(client, diet='nonveg', allergens=['dairy'], **changes))
+    return bearer(eval_token(client, **{"diet": "nonveg", "allergens": ["dairy"], **changes}))
 
 
 @pytest.mark.parametrize('diet,expected', [
