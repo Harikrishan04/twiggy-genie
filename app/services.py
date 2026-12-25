@@ -363,3 +363,171 @@ def get_menu(user_id: UUID, restaurant_id: str) -> RestaurantResult:
             raise ServiceError(404, "Open restaurant not found")
         dishes = _menu_dishes(conn, restaurant_id, profile, RestaurantSearch())
     return _restaurant_result(row, dishes, profile.city)
+
+
+MAX_CART_QUANTITY = 32_767  # Matches cart_items.quantity SMALLINT.
+HIGH_VALUE_THRESHOLD = 2000
+Quantity = Annotated[int, Field(strict=True, ge=0, le=MAX_CART_QUANTITY)]
+
+
+class CartItemInput(InputModel):
+    dish_id: str = Field(min_length=1, max_length=100)
+    quantity: Quantity
+
+
+class CartItem(BaseModel):
+    dish_id: str
+    name: str
+    unit_price: int
+    quantity: int
+    line_total: int
+
+
+class Cart(BaseModel):
+    restaurant_id: str | None
+    items: list[CartItem]
+    total: int
+    over_budget: bool
+    above_2000: bool
+
+
+def _diet_allows(diet: str, dish: dict) -> bool:
+    if diet == "veg":
+        return dish["veg_type"] == "veg"
+    if diet == "jain":
+        return dish["veg_type"] == "veg" and bool(dish["jain_friendly"])
+    if diet == "eggetarian":
+        return dish["veg_type"] in ("veg", "egg")
+    return True
+
+
+def _lock_profile(conn: psycopg.Connection, user_id: UUID) -> Profile:
+    row = conn.execute(
+        f"SELECT {PROFILE_COLUMNS} FROM users WHERE id = %s FOR UPDATE", (user_id,),
+    ).fetchone()
+    if row is None:
+        raise ServiceError(401, "Invalid or expired bearer token")
+    return Profile(**row)
+
+
+def _validate_dish_for_user(
+    conn: psycopg.Connection, profile: Profile, dish_id: str,
+) -> dict:
+    dish = conn.execute(
+        """SELECT d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly,
+                  d.allergens, d.price, r.city, r.is_open
+           FROM dishes d
+           JOIN restaurants r ON r.id = d.restaurant_id
+           WHERE d.id = %s""",
+        (dish_id,),
+    ).fetchone()
+    if dish is None:
+        raise ServiceError(404, "Dish not found")
+    if dish["city"] != profile.city:
+        raise ServiceError(404, "Dish not found in your city")
+    if not dish["is_open"]:
+        raise ServiceError(409, "Restaurant is closed")
+    if not _diet_allows(profile.diet, dish):
+        raise ServiceError(400, "Dish conflicts with your diet")
+    if set(dish["allergens"]) & set(profile.allergens):
+        raise ServiceError(400, "Dish contains a restricted allergen")
+    return dish
+
+
+def _check_single_restaurant(
+    conn: psycopg.Connection, cart_id: UUID, restaurant_id: str,
+) -> None:
+    rows = conn.execute(
+        """SELECT DISTINCT d.restaurant_id
+           FROM cart_items ci
+           JOIN dishes d ON d.id = ci.dish_id
+           WHERE ci.cart_id = %s""",
+        (cart_id,),
+    ).fetchall()
+    existing = {row["restaurant_id"] for row in rows}
+    if existing and existing != {restaurant_id}:
+        raise ServiceError(409, "Cart already contains items from another restaurant")
+
+
+def _load_cart(conn: psycopg.Connection, profile: Profile) -> Cart:
+    rows = conn.execute(
+        """SELECT ci.dish_id, d.restaurant_id, d.name, d.price, ci.quantity
+           FROM carts c
+           JOIN cart_items ci ON ci.cart_id = c.id
+           JOIN dishes d ON d.id = ci.dish_id
+           WHERE c.user_id = %s
+           ORDER BY ci.dish_id""",
+        (profile.id,),
+    ).fetchall()
+    items = [
+        CartItem(
+            dish_id=row["dish_id"],
+            name=row["name"],
+            unit_price=row["price"],
+            quantity=row["quantity"],
+            line_total=row["price"] * row["quantity"],
+        )
+        for row in rows
+    ]
+    total = sum(item.line_total for item in items)
+    restaurant_id = rows[0]["restaurant_id"] if rows else None
+    over_budget = profile.default_budget is not None and total > profile.default_budget
+    return Cart(
+        restaurant_id=restaurant_id,
+        items=items,
+        total=total,
+        over_budget=over_budget,
+        above_2000=total > HIGH_VALUE_THRESHOLD,
+    )
+
+
+def view_cart(user_id: UUID) -> Cart:
+    with database() as conn:
+        row = conn.execute(
+            f"SELECT {PROFILE_COLUMNS} FROM users WHERE id = %s", (user_id,),
+        ).fetchone()
+        if row is None:
+            raise ServiceError(401, "Invalid or expired bearer token")
+        return _load_cart(conn, Profile(**row))
+
+
+def add_to_cart(user_id: UUID, item: CartItemInput) -> Cart:
+    with database() as conn:
+        # Lock the user row to serialize concurrent cart updates and profile edits.
+        profile = _lock_profile(conn, user_id)
+        if item.quantity == 0:
+            cart = conn.execute(
+                "SELECT id FROM carts WHERE user_id = %s FOR UPDATE", (user_id,),
+            ).fetchone()
+            if cart is not None:
+                deleted = conn.execute(
+                    "DELETE FROM cart_items WHERE cart_id = %s AND dish_id = %s",
+                    (cart["id"], item.dish_id),
+                )
+                if deleted.rowcount:
+                    conn.execute(
+                        "UPDATE carts SET updated_at = now() WHERE id = %s",
+                        (cart["id"],),
+                    )
+            return _load_cart(conn, profile)
+
+        dish = _validate_dish_for_user(conn, profile, item.dish_id)
+        cart = conn.execute(
+            "SELECT id FROM carts WHERE user_id = %s FOR UPDATE", (user_id,),
+        ).fetchone()
+        if cart is None:
+            cart = conn.execute(
+                "INSERT INTO carts (user_id) VALUES (%s) RETURNING id", (user_id,),
+            ).fetchone()
+        else:
+            _check_single_restaurant(conn, cart["id"], dish["restaurant_id"])
+
+        conn.execute(
+            """INSERT INTO cart_items (cart_id, dish_id, quantity)
+               VALUES (%s, %s, %s)
+               ON CONFLICT (cart_id, dish_id)
+               DO UPDATE SET quantity = EXCLUDED.quantity""",
+            (cart["id"], dish["id"], item.quantity),
+        )
+        conn.execute("UPDATE carts SET updated_at = now() WHERE id = %s", (cart["id"],))
+        return _load_cart(conn, profile)

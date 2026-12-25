@@ -72,3 +72,13 @@ def search_restaurants(
 @app.get("/api/restaurants/{restaurant_id}/menu", response_model=services.RestaurantResult)
 def get_menu(restaurant_id: str, user_id: UserId) -> services.RestaurantResult:
     return services.get_menu(user_id, restaurant_id)
+
+
+@app.get("/api/cart", response_model=services.Cart)
+def view_cart(user_id: UserId) -> services.Cart:
+    return services.view_cart(user_id)
+
+
+@app.post("/api/cart/items", response_model=services.Cart)
+def add_to_cart(data: services.CartItemInput, user_id: UserId) -> services.Cart:
+    return services.add_to_cart(user_id, data)
