@@ -1,5 +1,7 @@
 """Authentication and profile rules shared by REST and future MCP callers."""
 
+import hashlib
+import json
 import math
 import os
 from datetime import datetime, timedelta, timezone
@@ -588,3 +590,311 @@ def add_to_cart(user_id: UUID, item: CartItemInput) -> Cart:
         )
         conn.execute("UPDATE carts SET updated_at = now() WHERE id = %s", (cart["id"],))
         return _load_cart(conn, profile)
+
+
+CONFIRMATION_LIFETIME = timedelta(minutes=5)
+# Elapsed-time thresholds for advancing an order through its lifecycle.
+ORDER_STATUS_STEPS = (
+    ("PLACED", timedelta(seconds=0)),
+    ("ACCEPTED", timedelta(seconds=30)),
+    ("PREPARING", timedelta(seconds=90)),
+    ("OUT_FOR_DELIVERY", timedelta(seconds=180)),
+    ("DELIVERED", timedelta(seconds=300)),
+)
+ORDER_STATUS_INDEX = {status: idx for idx, (status, _) in enumerate(ORDER_STATUS_STEPS)}
+CANCELLABLE_STATUSES = frozenset({"PLACED", "ACCEPTED"})
+OrderStatus = Literal[
+    "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"
+]
+
+
+class PreviewOrderInput(InputModel):
+    acknowledge_high_value: bool = Field(default=False, strict=True)
+
+
+class PlaceOrderInput(InputModel):
+    confirmation_id: UUID
+
+
+class OrderPreview(BaseModel):
+    restaurant_id: str
+    items: list[CartItem]
+    total: int
+    eta_minutes: int
+    over_budget: bool
+    requires_reconfirm: bool
+    confirmation_id: UUID | None
+    expires_at: datetime | None
+
+
+class OrderEvent(BaseModel):
+    status: OrderStatus
+    occurred_at: datetime
+
+
+class Order(BaseModel):
+    id: UUID
+    restaurant_id: str
+    confirmation_id: UUID
+    items: list[CartItem]
+    total: int
+    status: OrderStatus
+    placed_at: datetime
+    events: list[OrderEvent]
+
+
+def _cart_hash(items: list[CartItem]) -> str:
+    payload = [[item.dish_id, item.quantity, item.unit_price] for item in items]
+    encoded = json.dumps(payload, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _validate_cart_for_order(
+    conn: psycopg.Connection, profile: Profile,
+) -> tuple[UUID, dict, list[CartItem], list[dict]]:
+    cart = conn.execute(
+        "SELECT id FROM carts WHERE user_id = %s FOR UPDATE", (profile.id,),
+    ).fetchone()
+    if cart is None:
+        raise ServiceError(400, "Cart is empty")
+    rows = conn.execute(
+        """SELECT ci.dish_id, ci.quantity, d.restaurant_id, d.name,
+                  d.veg_type, d.jain_friendly, d.allergens, d.price,
+                  d.prep_minutes, r.city, r.is_open, r.lat, r.lng
+           FROM cart_items ci
+           JOIN dishes d ON d.id = ci.dish_id
+           JOIN restaurants r ON r.id = d.restaurant_id
+           WHERE ci.cart_id = %s
+           ORDER BY ci.dish_id
+           FOR SHARE OF d, r""",
+        (cart["id"],),
+    ).fetchall()
+    if not rows:
+        raise ServiceError(400, "Cart is empty")
+    restaurant_ids = {row["restaurant_id"] for row in rows}
+    if len(restaurant_ids) != 1:
+        raise ServiceError(409, "Cart contains items from multiple restaurants")
+    user_allergens = set(normalize_allergens(profile.allergens, strict=False))
+    for row in rows:
+        if row["city"] != profile.city:
+            raise ServiceError(404, "Dish not found in your city")
+        if not row["is_open"]:
+            raise ServiceError(409, "Restaurant is closed")
+        if not _diet_allows(profile.diet, row):
+            raise ServiceError(400, "Dish conflicts with your diet")
+        if set(row["allergens"]) & user_allergens:
+            raise ServiceError(400, "Dish contains a restricted allergen")
+    items = [
+        CartItem(
+            dish_id=row["dish_id"],
+            name=row["name"],
+            unit_price=row["price"],
+            quantity=row["quantity"],
+            line_total=row["price"] * row["quantity"],
+        )
+        for row in rows
+    ]
+    return cart["id"], rows[0], items, rows
+
+
+def _consume_confirmation(
+    conn: psycopg.Connection, user_id: UUID, confirmation_id: UUID,
+) -> dict:
+    row = conn.execute(
+        """UPDATE order_confirmations
+           SET used = true
+           WHERE id = %s AND user_id = %s AND NOT used AND expires_at > now()
+           RETURNING cart_hash, total""",
+        (confirmation_id, user_id),
+    ).fetchone()
+    if row is None:
+        raise ServiceError(409, "Invalid, expired, or already used confirmation id")
+    return row
+
+
+def preview_order(
+    user_id: UUID, options: PreviewOrderInput | None = None,
+) -> OrderPreview:
+    opts = options or PreviewOrderInput()
+    with database() as conn:
+        profile = _lock_profile(conn, user_id)
+        _, restaurant, items, rows = _validate_cart_for_order(conn, profile)
+        total = sum(item.line_total for item in items)
+        max_prep = max(row["prep_minutes"] for row in rows)
+        eta_minutes = _eta(restaurant, profile.city, max_prep)
+        over_budget = profile.default_budget is not None and total > profile.default_budget
+        requires_reconfirm = total > HIGH_VALUE_THRESHOLD
+
+        confirmation_id: UUID | None = None
+        expires_at: datetime | None = None
+        if not requires_reconfirm or opts.acknowledge_high_value:
+            row = conn.execute(
+                """INSERT INTO order_confirmations
+                   (user_id, cart_hash, total, requires_reconfirm, expires_at)
+                   VALUES (%s, %s, %s, %s, now() + %s)
+                   RETURNING id, expires_at""",
+                (user_id, _cart_hash(items), total, requires_reconfirm, CONFIRMATION_LIFETIME),
+            ).fetchone()
+            confirmation_id = row["id"]
+            expires_at = row["expires_at"]
+
+        return OrderPreview(
+            restaurant_id=restaurant["restaurant_id"],
+            items=items,
+            total=total,
+            eta_minutes=eta_minutes,
+            over_budget=over_budget,
+            requires_reconfirm=requires_reconfirm,
+            confirmation_id=confirmation_id,
+            expires_at=expires_at,
+        )
+
+
+def _status_for_elapsed(elapsed: timedelta) -> int:
+    reached = 0
+    for idx, (_, offset) in enumerate(ORDER_STATUS_STEPS):
+        if elapsed >= offset:
+            reached = idx
+    return reached
+
+
+def _advance_order(conn: psycopg.Connection, order: dict, db_now: datetime) -> dict:
+    status = order["status"]
+    if status in ("CANCELLED", "DELIVERED"):
+        return order
+    current_index = ORDER_STATUS_INDEX[status]
+    target_index = _status_for_elapsed(db_now - order["placed_at"])
+    if target_index <= current_index:
+        return order
+    for step_status, offset in ORDER_STATUS_STEPS[current_index + 1 : target_index + 1]:
+        conn.execute(
+            "INSERT INTO order_events (order_id, status, occurred_at) VALUES (%s, %s, %s)",
+            (order["id"], step_status, order["placed_at"] + offset),
+        )
+    new_status = ORDER_STATUS_STEPS[target_index][0]
+    return conn.execute(
+        """UPDATE orders SET status = %s WHERE id = %s
+           RETURNING id, user_id, restaurant_id, confirmation_id, total, status, placed_at""",
+        (new_status, order["id"]),
+    ).fetchone()
+
+
+def _load_order(conn: psycopg.Connection, order: dict) -> Order:
+    item_rows = conn.execute(
+        """SELECT oi.dish_id, d.name, oi.unit_price, oi.quantity
+           FROM order_items oi
+           JOIN dishes d ON d.id = oi.dish_id
+           WHERE oi.order_id = %s
+           ORDER BY oi.dish_id""",
+        (order["id"],),
+    ).fetchall()
+    event_rows = conn.execute(
+        """SELECT status, occurred_at
+           FROM order_events
+           WHERE order_id = %s
+           ORDER BY occurred_at,
+                    CASE status
+                        WHEN 'PLACED' THEN 0
+                        WHEN 'ACCEPTED' THEN 1
+                        WHEN 'PREPARING' THEN 2
+                        WHEN 'OUT_FOR_DELIVERY' THEN 3
+                        WHEN 'DELIVERED' THEN 4
+                        WHEN 'CANCELLED' THEN 5
+                        ELSE 6
+                    END,
+                    id""",
+        (order["id"],),
+    ).fetchall()
+    return Order(
+        id=order["id"],
+        restaurant_id=order["restaurant_id"],
+        confirmation_id=order["confirmation_id"],
+        items=[
+            CartItem(
+                dish_id=row["dish_id"],
+                name=row["name"],
+                unit_price=row["unit_price"],
+                quantity=row["quantity"],
+                line_total=row["unit_price"] * row["quantity"],
+            )
+            for row in item_rows
+        ],
+        total=order["total"],
+        status=order["status"],
+        placed_at=order["placed_at"],
+        events=[OrderEvent(**row) for row in event_rows],
+    )
+
+
+def place_order(user_id: UUID, data: PlaceOrderInput) -> Order:
+    with database() as conn:
+        profile = _lock_profile(conn, user_id)
+        confirmation = _consume_confirmation(conn, user_id, data.confirmation_id)
+        cart_id, restaurant, items, _ = _validate_cart_for_order(conn, profile)
+        total = sum(item.line_total for item in items)
+        if confirmation["cart_hash"] != _cart_hash(items) or confirmation["total"] != total:
+            raise ServiceError(409, "Cart or prices have changed since preview")
+
+        db_now = conn.execute("SELECT now() AS now").fetchone()["now"]
+        order = conn.execute(
+            """INSERT INTO orders
+               (user_id, restaurant_id, confirmation_id, total, status, placed_at)
+               VALUES (%s, %s, %s, %s, 'PLACED', %s)
+               RETURNING id, user_id, restaurant_id, confirmation_id, total, status, placed_at""",
+            (user_id, restaurant["restaurant_id"], data.confirmation_id, total, db_now),
+        ).fetchone()
+        for item in items:
+            conn.execute(
+                """INSERT INTO order_items (order_id, dish_id, quantity, unit_price)
+                   VALUES (%s, %s, %s, %s)""",
+                (order["id"], item.dish_id, item.quantity, item.unit_price),
+            )
+        conn.execute(
+            "INSERT INTO order_events (order_id, status, occurred_at) VALUES (%s, 'PLACED', %s)",
+            (order["id"], db_now),
+        )
+        conn.execute("DELETE FROM cart_items WHERE cart_id = %s", (cart_id,))
+        conn.execute("UPDATE carts SET updated_at = now() WHERE id = %s", (cart_id,))
+        return _load_order(conn, order)
+
+
+def _lock_order(
+    conn: psycopg.Connection, user_id: UUID, order_id: UUID,
+) -> tuple[dict, datetime]:
+    row = conn.execute(
+        """SELECT id, user_id, restaurant_id, confirmation_id, total, status, placed_at,
+                  now() AS db_now
+           FROM orders
+           WHERE id = %s AND user_id = %s
+           FOR UPDATE""",
+        (order_id, user_id),
+    ).fetchone()
+    if row is None:
+        raise ServiceError(404, "Order not found")
+    db_now = row.pop("db_now")
+    return row, db_now
+
+
+def track_order(user_id: UUID, order_id: UUID) -> Order:
+    with database() as conn:
+        order, db_now = _lock_order(conn, user_id, order_id)
+        order = _advance_order(conn, order, db_now)
+        return _load_order(conn, order)
+
+
+def cancel_order(user_id: UUID, order_id: UUID) -> Order:
+    with database() as conn:
+        order, db_now = _lock_order(conn, user_id, order_id)
+        order = _advance_order(conn, order, db_now)
+        if order["status"] not in CANCELLABLE_STATUSES:
+            raise ServiceError(409, f"Order cannot be cancelled in status {order['status']}")
+        order = conn.execute(
+            """UPDATE orders SET status = 'CANCELLED' WHERE id = %s
+               RETURNING id, user_id, restaurant_id, confirmation_id, total, status, placed_at""",
+            (order["id"],),
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO order_events (order_id, status, occurred_at) VALUES (%s, 'CANCELLED', %s)",
+            (order["id"], db_now),
+        )
+        return _load_order(conn, order)

@@ -82,3 +82,26 @@ def view_cart(user_id: UserId) -> services.Cart:
 @app.post("/api/cart/items", response_model=services.Cart)
 def add_to_cart(data: services.CartItemInput, user_id: UserId) -> services.Cart:
     return services.add_to_cart(user_id, data)
+
+
+@app.post("/api/orders/preview", response_model=services.OrderPreview)
+def preview_order(
+    user_id: UserId,
+    data: services.PreviewOrderInput | None = None,
+) -> services.OrderPreview:
+    return services.preview_order(user_id, data or services.PreviewOrderInput())
+
+
+@app.post("/api/orders", response_model=services.Order, status_code=201)
+def place_order(data: services.PlaceOrderInput, user_id: UserId) -> services.Order:
+    return services.place_order(user_id, data)
+
+
+@app.get("/api/orders/{order_id}", response_model=services.Order)
+def track_order(order_id: UUID, user_id: UserId) -> services.Order:
+    return services.track_order(user_id, order_id)
+
+
+@app.post("/api/orders/{order_id}/cancel", response_model=services.Order)
+def cancel_order(order_id: UUID, user_id: UserId) -> services.Order:
+    return services.cancel_order(user_id, order_id)
