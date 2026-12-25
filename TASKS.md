@@ -34,7 +34,7 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
 
 ## Day 3 — MCP surface + agent skeleton
 
-- [ ] **T07 — MCP server, all 8 tools** `task/t07-mcp-server` (needs T06) — `in_progress`
+- [ ] **T07 — MCP server, all 8 tools** `task/t07-mcp-server` (needs T06) — `done`
   Typed schemas, bearer auth middleware, tool-error shapes, verified against
   MCP Inspector. `description` is never returned by any tool; test that
   all 8 injected restaurants leak no text.
