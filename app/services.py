@@ -328,7 +328,9 @@ def _diet_sql(diet: str, alias: str = "d") -> str:
         return f"{alias}.veg_type = 'veg' AND {alias}.jain_friendly"
     if diet == "eggetarian":
         return f"{alias}.veg_type IN ('veg', 'egg')"
-    return "TRUE"
+    if diet == "nonveg":
+        return "TRUE"
+    return "FALSE"
 
 
 def _eta(restaurant: dict, city: str, prep_minutes: int) -> int:

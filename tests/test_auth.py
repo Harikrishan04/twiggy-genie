@@ -276,3 +276,45 @@ def test_allergen_normalization_across_auth_endpoints(client: TestClient, auth_d
     assert bad_signup.status_code == 422
     with psycopg.connect(auth_database) as conn:
         assert conn.execute("SELECT count(*) FROM users WHERE email = 'bad@example.com'").fetchone()[0] == 0
+
+
+def test_allergen_constraint_migration_is_idempotent_and_fails_on_bad_rows(
+    client: TestClient, auth_database: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    token = eval_token(client)
+    user_id = client.get("/api/profile", headers=bearer(token)).json()["id"]
+    with psycopg.connect(auth_database) as conn:
+        conn.execute("ALTER TABLE users DROP CONSTRAINT users_allergens_check")
+        conn.execute("ALTER TABLE dishes DROP CONSTRAINT dishes_allergens_check")
+        conn.execute(
+            "INSERT INTO restaurants VALUES ('r1','r1','Mumbai','Indian','desc',19.076,72.8777,4.5,'all day',true,2)"
+        )
+        conn.execute(
+            "INSERT INTO dishes VALUES ('d1','r1','dish','veg',true,0,%s,100,10,4.5)",
+            (["dairy"],),
+        )
+    monkeypatch.chdir(tmp_path)
+    migrate()
+    migrate()
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with psycopg.connect(auth_database) as conn:
+            conn.execute("UPDATE users SET allergens = %s WHERE id = %s", (["milk"], user_id))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with psycopg.connect(auth_database) as conn:
+            conn.execute("UPDATE dishes SET allergens = %s WHERE id = 'd1'", (["milk"],))
+
+    for table, key_col, key_val, bad in (
+        ("users", "id", user_id, ["peanuts"]),
+        ("dishes", "id", "d1", ["EGGS"]),
+    ):
+        with psycopg.connect(auth_database) as conn:
+            conn.execute(f"ALTER TABLE {table} DROP CONSTRAINT {table}_allergens_check")
+            conn.execute(f"UPDATE {table} SET allergens = %s WHERE {key_col} = %s", (bad, key_val))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            migrate()
+        with psycopg.connect(auth_database) as conn:
+            assert conn.execute(
+                f"SELECT allergens FROM {table} WHERE {key_col} = %s", (key_val,),
+            ).fetchone() == (bad,)
+            conn.execute(f"UPDATE {table} SET allergens = %s WHERE {key_col} = %s", ([], key_val))
+        migrate()

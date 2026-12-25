@@ -348,25 +348,40 @@ def test_quantity_cap_accepts_50_and_rejects_51(client: TestClient, cart_catalog
     assert client.get("/api/cart", headers=headers).json() == at_cap.json()
 
 
-def test_stored_unnormalized_profile_allergens_blocked_in_cart(
-    client: TestClient, cart_catalog: None, auth_database: str,
+@pytest.mark.parametrize("bad_allergens", [
+    ["  Peanuts "],
+    ["peanuts"],
+    ["Tree Nut"],
+    ["EGGS"],
+    ["milk"],
+    [""],
+    ["dairy", "milk"],
+    [None],
+])
+def test_database_rejects_bad_allergens(
+    client: TestClient, cart_catalog: None, auth_database: str, bad_allergens: list,
 ) -> None:
-    headers = _auth(client, diet="nonveg", allergens=[])
+    headers = _auth(client, diet="nonveg", allergens=["dairy"])
     user_id = _user_id(client, headers)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with psycopg.connect(auth_database) as conn:
+            conn.execute(
+                "UPDATE users SET allergens = %s::text[] WHERE id = %s",
+                (bad_allergens, user_id),
+            )
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with psycopg.connect(auth_database) as conn:
+            conn.execute(
+                "UPDATE dishes SET allergens = %s::text[] WHERE id = 'r1-veg'",
+                (bad_allergens,),
+            )
     with psycopg.connect(auth_database) as conn:
-        conn.execute(
-            "UPDATE users SET allergens = %s WHERE id = %s",
-            (["  Peanuts ", "Tree Nut", "EGGS"], user_id),
-        )
-    for dish_id in ("r1-peanut", "r1-treenut"):
-        response = client.post("/api/cart/items", headers=headers, json={"dish_id": dish_id, "quantity": 1})
-        assert response.status_code == 400
-    assert client.get("/api/cart", headers=headers).json()["items"] == []
-
-    # Updating an unrelated profile field works without crashing on stored unnormalized values.
-    updated = client.patch("/api/profile", headers=headers, json={"diet": "veg"})
-    assert updated.status_code == 200
-    assert updated.json()["allergens"] == ["peanut", "tree_nut", "egg"]
+        assert conn.execute(
+            "SELECT allergens FROM users WHERE id = %s", (user_id,),
+        ).fetchone() == (["dairy"],)
+        assert conn.execute(
+            "SELECT allergens FROM dishes WHERE id = 'r1-veg'",
+        ).fetchone() == ([],)
 
 
 def test_diet_allows_rejects_unknown_diet() -> None:

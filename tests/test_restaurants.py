@@ -140,7 +140,7 @@ def test_result_caps_and_prep_include_dishes_beyond_menu_cap(client, catalog, au
     assert result['eta_minutes'] == 1
 
 
-def test_stored_unnormalized_profile_allergens_filter_menus(client, catalog, auth_database):
+def test_canonical_profile_allergens_filter_menus(client, catalog, auth_database):
     with psycopg.connect(auth_database) as conn:
         conn.execute(
             "INSERT INTO dishes VALUES ('near-peanut','near','peanut','veg',true,0,'{peanut}',40,2,4.5)"
@@ -151,13 +151,7 @@ def test_stored_unnormalized_profile_allergens_filter_menus(client, catalog, aut
         conn.execute(
             "INSERT INTO dishes VALUES ('near-egg-all','near','egg-all','egg',true,0,'{egg}',40,2,4.5)"
         )
-    auth = headers(client, allergens=[])
-    user_id = client.get('/api/profile', headers=auth).json()['id']
-    with psycopg.connect(auth_database) as conn:
-        conn.execute(
-            "UPDATE users SET allergens = %s WHERE id = %s",
-            (['  Peanuts ', 'Tree Nuts', 'EGGS'], user_id),
-        )
+    auth = headers(client, allergens=['peanut', 'tree_nut', 'egg'])
     menu = client.get('/api/restaurants/near/menu', headers=auth)
     assert menu.status_code == 200
     names = {d['name'] for d in menu.json()['dishes']}
@@ -165,3 +159,9 @@ def test_stored_unnormalized_profile_allergens_filter_menus(client, catalog, aut
     assert 'treenut' not in names
     assert 'egg-all' not in names
     assert 'dairy' in names
+
+
+def test_diet_sql_rejects_unknown_diet():
+    for unknown in ('vegan', 'unknown', ''):
+        assert services._diet_sql(unknown) == 'FALSE'
+    assert services._diet_sql('nonveg') == 'TRUE'
