@@ -24,13 +24,13 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
 - [x] **T04 — restaurants & menu endpoints** `task/t04-restaurants` — `done` (needs T02)
   `search_restaurants` (cuisine/veg/price/rating/ETA filters), `get_menu`,
   closed-restaurant exclusion, ETA calc (ARCHITECTURE.md, ETA).
-- [ ] **T05 — cart endpoints + guardrails** `task/t05-cart` (needs T03, T04) — `in_progress`
+- [ ] **T05 — cart endpoints + guardrails** `task/t05-cart` (needs T03, T04) — `done`
   `add_to_cart`, `view_cart`, allergen/diet re-validation on every add
   (ARCHITECTURE.md, Order rules).
-- [ ] **T06 — preview/place/track/cancel + confirmation-id + simulator**
+- [ ] **T06 — preview/place/track/cancel + confirmation-id + simulator** — `in_progress`
   `task/t06-order-lifecycle` (needs T05)
   The confirmation-id flow (ARCHITECTURE.md, Consent), lifecycle state machine,
-  timer-driven status simulator, ≥₹2000 reconfirm flag.
+  timer-driven status simulator, >₹2000 reconfirm flag.
 
 ## Day 3 — MCP surface + agent skeleton
 
