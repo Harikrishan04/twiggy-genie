@@ -1,5 +1,6 @@
 """FastAPI entry point. Business rules live in services."""
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -136,9 +137,57 @@ def place_order(data: services.PlaceOrderInput, user_id: UserId) -> services.Ord
     return services.place_order(user_id, data)
 
 
+ORDER_EVENTS_POLL_SECONDS = 5.0
+TERMINAL_ORDER_STATUSES = frozenset({"DELIVERED", "CANCELLED"})
+
+
+def _order_status_event(order: services.Order) -> dict[str, str]:
+    occurred_at = order.events[-1].occurred_at if order.events else order.placed_at
+    return {
+        "order_id": str(order.id),
+        "status": order.status,
+        "occurred_at": occurred_at.isoformat(),
+    }
+
+
 @app.get("/api/orders/{order_id}", response_model=services.Order)
 def track_order(order_id: UUID, user_id: UserId) -> services.Order:
     return services.track_order(user_id, order_id)
+
+
+@app.get("/api/orders/{order_id}/events")
+async def order_events(
+    order_id: UUID,
+    user_id: UserId,
+    request: Request,
+) -> StreamingResponse:
+    # Check existence and ownership before opening the SSE response so non-owners get 404.
+    initial = await asyncio.to_thread(services.track_order, user_id, order_id)
+
+    async def event_stream() -> AsyncIterator[str]:
+        last_status: str | None = None
+        current = initial
+        while True:
+            if current.status != last_status:
+                last_status = current.status
+                yield genie.format_sse(_order_status_event(current))
+            if current.status in TERMINAL_ORDER_STATUSES:
+                break
+            if await request.is_disconnected():
+                break
+            await asyncio.sleep(ORDER_EVENTS_POLL_SECONDS)
+            if await request.is_disconnected():
+                break
+            try:
+                current = await asyncio.to_thread(services.track_order, user_id, order_id)
+            except services.ServiceError:
+                break
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/orders/{order_id}/cancel", response_model=services.Order)

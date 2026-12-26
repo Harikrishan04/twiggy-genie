@@ -617,6 +617,7 @@
     let toolCardsById = new Map();
     let toolCardSeq = 0;
     let streaming = false;
+    let streamBubble = null;
 
     const authSection = document.getElementById("auth-section");
     const appSection = document.getElementById("app-section");
@@ -884,6 +885,7 @@
     }
 
     function clearSession(message = "") {
+      stopOrderEventStreams();
       cancelRecognition();
       stopSpeech();
       ttsToggle.checked = false;
@@ -893,6 +895,7 @@
       conversationId = newConversationId();
       chatHistory = [];
       toolCardsById = new Map();
+      streamBubble = null;
       chatLog.textContent = "";
       profileBar.classList.add("hidden");
       appSection.classList.add("hidden");
@@ -902,6 +905,24 @@
 
     function scrollChat() {
       chatLog.scrollTop = chatLog.scrollHeight;
+    }
+
+    function clearStreamBubble() {
+      if (streamBubble) {
+        streamBubble.remove();
+        streamBubble = null;
+      }
+    }
+
+    function appendStreamDelta(text) {
+      if (!streamBubble) {
+        const div = document.createElement("div");
+        div.className = "msg assistant";
+        chatLog.appendChild(div);
+        streamBubble = div;
+      }
+      streamBubble.textContent += text;
+      scrollChat();
     }
 
     function addMessage(role, text) {
@@ -1240,6 +1261,117 @@
       container.appendChild(label);
     }
 
+    const ORDER_STATUS_LABELS = {
+      PLACED: "Order placed",
+      ACCEPTED: "Order accepted",
+      PREPARING: "Preparing",
+      OUT_FOR_DELIVERY: "Out for delivery",
+      DELIVERED: "Delivered",
+      CANCELLED: "Cancelled",
+    };
+    const TERMINAL_ORDER_STATUSES = new Set(["DELIVERED", "CANCELLED"]);
+    const orderEventControllers = new Map();
+
+    function stopOrderEventStreams() {
+      for (const controller of orderEventControllers.values()) {
+        controller.abort();
+      }
+      orderEventControllers.clear();
+    }
+
+    function formatOrderStatusMessage(orderId, status) {
+      const label = ORDER_STATUS_LABELS[status] || status;
+      const shortId = String(orderId).slice(0, 8);
+      return `Order ${shortId} status: ${label} (${status})`;
+    }
+
+    async function trackOrderStatus(order, statusLineEl = null) {
+      if (!order || !order.id || !token) return;
+      const orderId = String(order.id);
+      if (TERMINAL_ORDER_STATUSES.has(order.status)) return;
+      if (orderEventControllers.has(orderId)) return;
+
+      const controller = new AbortController();
+      const sessionToken = token;
+      orderEventControllers.set(orderId, controller);
+      let lastStatus = order.status ? String(order.status) : null;
+      let reader = null;
+
+      try {
+        const resp = await fetch(`/api/orders/${encodeURIComponent(orderId)}/events`, {
+          method: "GET",
+          headers: authHeaders(),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || token !== sessionToken) return;
+        if (resp.status === 401) {
+          clearSession("Session expired. Please log in again.");
+          return;
+        }
+        if (!resp.ok || !resp.body) return;
+
+        reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        const handleFrames = (frames) => {
+          for (const frame of frames) {
+            for (const line of frame.split("\n")) {
+              if (!line.startsWith("data: ")) continue;
+              let payload;
+              try {
+                payload = JSON.parse(line.slice(6));
+              } catch (err) {
+                continue;
+              }
+              if (controller.signal.aborted || token !== sessionToken) return true;
+              if (!payload || !payload.status) continue;
+              const status = String(payload.status);
+              if (status !== lastStatus) {
+                lastStatus = status;
+                if (statusLineEl && statusLineEl.isConnected) {
+                  statusLineEl.textContent = `Status: ${status}`;
+                }
+                addMessage("assistant", formatOrderStatusMessage(orderId, status));
+              }
+              if (TERMINAL_ORDER_STATUSES.has(status)) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (controller.signal.aborted || token !== sessionToken) break;
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              handleFrames([buffer]);
+            }
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+          if (handleFrames(frames)) {
+            controller.abort();
+            break;
+          }
+        }
+      } catch (err) {
+        // Ignore aborts on logout/completion and transient disconnect errors.
+      } finally {
+        if (reader) {
+          reader.cancel().catch(() => {});
+        }
+        if (orderEventControllers.get(orderId) === controller) {
+          orderEventControllers.delete(orderId);
+        }
+      }
+    }
+
     function renderOrderCard(order, fallbackEtaMinutes) {
       const card = document.createElement("div");
       card.className = "order-card";
@@ -1292,6 +1424,7 @@
 
       chatLog.appendChild(card);
       scrollChat();
+      trackOrderStatus(order, statusLine);
     }
 
     function renderPreviewCard(initialPreview) {
@@ -1640,6 +1773,9 @@
 
     function handleStreamEvent(event) {
       if (event.type === "tool_call") {
+        if (event.name === "preview_order") {
+          clearStreamBubble();
+        }
         setStatus(streamStatus, `Running ${event.name}...`);
         addToolCallCard(event);
       } else if (event.type === "tool_result") {
@@ -1648,22 +1784,38 @@
       } else if (event.type === "cart") {
         renderCart(event.cart);
       } else if (event.type === "preview") {
+        clearStreamBubble();
         renderPreviewCard(event.preview);
       } else if (event.type === "order") {
+        clearStreamBubble();
         chatLog.querySelectorAll(".preview-card").forEach((el) => el.remove());
         renderOrderCard(event.order, event.eta_minutes);
+      } else if (event.type === "delta") {
+        if (event.text) {
+          appendStreamDelta(event.text);
+        }
       } else if (event.type === "assistant") {
         if (event.text) {
-          addMessage("assistant", event.text);
+          if (streamBubble) {
+            streamBubble.textContent = event.text;
+            streamBubble = null;
+            scrollChat();
+          } else {
+            addMessage("assistant", event.text);
+          }
           chatHistory.push({ role: "assistant", content: event.text });
           speakReply(event.text);
+        } else {
+          clearStreamBubble();
         }
       } else if (event.type === "status") {
         setStatus(streamStatus, event.text || "Genie is thinking...");
       } else if (event.type === "error") {
+        clearStreamBubble();
         setStatus(streamStatus, "");
         addBanner("error", event.detail || "Something went wrong.");
       } else if (event.type === "done") {
+        clearStreamBubble();
         setStatus(streamStatus, "");
       }
     }
@@ -1671,6 +1823,7 @@
     async function sendChat(text) {
       if (!text || streaming) return;
       streaming = true;
+      streamBubble = null;
       sendBtn.disabled = true;
       setStatus(streamStatus, "Genie is thinking...");
       addMessage("user", text);
@@ -1717,6 +1870,7 @@
       } catch (err) {
         addBanner("error", "Network error while streaming chat.");
       } finally {
+        clearStreamBubble();
         streaming = false;
         sendBtn.disabled = false;
         setStatus(streamStatus, "");

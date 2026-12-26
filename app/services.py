@@ -945,3 +945,98 @@ def cancel_order(user_id: UUID, order_id: UUID) -> Order:
             (order["id"], db_now),
         )
         return _load_order(conn, order)
+
+
+MAX_USUAL_DISHES = 5
+
+
+class UsualItem(CartItem):
+    order_count: int
+
+
+class UsualOrder(BaseModel):
+    restaurant_id: str
+    restaurant_name: str
+    is_open: bool
+    order_count: int
+    items: list[UsualItem]
+    total: int
+
+
+def get_usual(user_id: UUID) -> UsualOrder | None:
+    """Return the user's most frequent non-cancelled restaurant and dishes with current prices."""
+    with database() as conn:
+        exists = conn.execute("SELECT id FROM users WHERE id = %s", (user_id,)).fetchone()
+        if exists is None:
+            raise ServiceError(401, "Invalid or expired bearer token")
+        restaurant = conn.execute(
+            """SELECT o.restaurant_id, r.name AS restaurant_name, r.is_open,
+                      COUNT(*)::int AS order_count, MAX(o.placed_at) AS last_ordered_at
+               FROM orders o
+               JOIN restaurants r ON r.id = o.restaurant_id
+               WHERE o.user_id = %s AND o.status <> 'CANCELLED'
+               GROUP BY o.restaurant_id, r.name, r.is_open
+               ORDER BY order_count DESC, last_ordered_at DESC, o.restaurant_id ASC
+               LIMIT 1""",
+            (user_id,),
+        ).fetchone()
+        if restaurant is None:
+            return None
+        dish_rows = conn.execute(
+            """WITH ranked_qty AS (
+                   SELECT oi.dish_id, oi.quantity,
+                          ROW_NUMBER() OVER (
+                              PARTITION BY oi.dish_id
+                              ORDER BY COUNT(*) DESC, MAX(o.placed_at) DESC, oi.quantity ASC
+                          ) AS rn
+                   FROM orders o
+                   JOIN order_items oi ON oi.order_id = o.id
+                   WHERE o.user_id = %s
+                     AND o.restaurant_id = %s
+                     AND o.status <> 'CANCELLED'
+                   GROUP BY oi.dish_id, oi.quantity
+               )
+               SELECT oi.dish_id, d.name, d.price AS unit_price,
+                      rq.quantity::int AS quantity,
+                      COUNT(DISTINCT o.id)::int AS order_count,
+                      SUM(oi.quantity)::int AS total_quantity,
+                      MAX(o.placed_at) AS last_ordered_at
+               FROM orders o
+               JOIN order_items oi ON oi.order_id = o.id
+               JOIN dishes d ON d.id = oi.dish_id
+               JOIN ranked_qty rq ON rq.dish_id = oi.dish_id AND rq.rn = 1
+               WHERE o.user_id = %s
+                 AND o.restaurant_id = %s
+                 AND o.status <> 'CANCELLED'
+               GROUP BY oi.dish_id, d.name, d.price, rq.quantity
+               ORDER BY order_count DESC, total_quantity DESC, last_ordered_at DESC, oi.dish_id ASC
+               LIMIT %s""",
+            (
+                user_id,
+                restaurant["restaurant_id"],
+                user_id,
+                restaurant["restaurant_id"],
+                MAX_USUAL_DISHES,
+            ),
+        ).fetchall()
+        if not dish_rows:
+            return None
+        items = [
+            UsualItem(
+                dish_id=row["dish_id"],
+                name=row["name"],
+                unit_price=row["unit_price"],
+                quantity=row["quantity"],
+                line_total=row["unit_price"] * row["quantity"],
+                order_count=row["order_count"],
+            )
+            for row in dish_rows
+        ]
+        return UsualOrder(
+            restaurant_id=restaurant["restaurant_id"],
+            restaurant_name=restaurant["restaurant_name"],
+            is_open=restaurant["is_open"],
+            order_count=restaurant["order_count"],
+            items=items,
+            total=sum(item.line_total for item in items),
+        )
