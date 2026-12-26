@@ -20,7 +20,12 @@ from app import genie
 from scripts.seed import main as seed
 from test_auth import auth_database  # noqa: F401
 from test_genie import (  # noqa: F401
+    FakeChoice,
+    FakeCompletion,
+    FakeFunction,
     FakeLLMClient,
+    FakeMessage,
+    FakeToolCall,
     _auth_headers,
     _install_fake_llm,
     _parse_sse,
@@ -398,6 +403,75 @@ def test_t09_batched_swap_with_failing_add_keeps_old_dish(
     assert results_3["r_old"]["is_error"] is True
     assert "old dish was kept" in results_3["r_old"]["result"]["error"].lower()
     assert _cart_rows(auth_database, uid) == [("r1-veg", 2)]
+
+
+@pytest.mark.parametrize(
+    "case_name,raw_bad_args",
+    [
+        ("invalid_json", "{not valid json"),
+        ("string_qty", json.dumps({"dish_id": "r1-jain", "quantity": "2"})),
+        ("float_qty", json.dumps({"dish_id": "r1-jain", "quantity": 2.0})),
+        ("bool_qty", json.dumps({"dish_id": "r1-jain", "quantity": True})),
+        ("negative_qty", json.dumps({"dish_id": "r1-jain", "quantity": -1})),
+        ("missing_qty", json.dumps({"dish_id": "r1-jain"})),
+    ],
+)
+def test_t09_malformed_batched_add_runs_first_and_keeps_old_dish(
+    server_url: str,
+    mcp_catalog: None,
+    auth_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    raw_bad_args: str,
+) -> None:
+    token = _issue_eval_token(server_url, diet="nonveg", allergens=[], budget=500)
+    uid = _user_id(server_url, token)
+    _seed_cart(server_url, token, "r1-veg", 2)
+
+    reply = FakeCompletion(
+        choices=[
+            FakeChoice(
+                message=FakeMessage(
+                    tool_calls=[
+                        FakeToolCall(
+                            id="r_old",
+                            function=FakeFunction(
+                                name="add_to_cart",
+                                arguments=json.dumps({"dish_id": "r1-veg", "quantity": 0}),
+                            ),
+                        ),
+                        FakeToolCall(
+                            id="a_bad",
+                            function=FakeFunction(
+                                name="add_to_cart",
+                                arguments=raw_bad_args,
+                            ),
+                        ),
+                    ]
+                )
+            )
+        ]
+    )
+    _install_fake_llm(
+        monkeypatch,
+        FakeLLMClient([reply, _text_reply("Could not swap; kept veg dish.")]),
+    )
+    events = _chat(server_url, token, [{"role": "user", "content": f"swap ({case_name})"}])
+    results = [e for e in events if e["type"] == "tool_result"]
+    assert [r["id"] for r in results] == ["a_bad", "r_old"]
+    assert results[0]["is_error"] is True
+    assert results[1]["is_error"] is True
+    assert "old dish was kept" in results[1]["result"]["error"].lower()
+    assert _cart_rows(auth_database, uid) == [("r1-veg", 2)]
+
+
+def test_t09_add_to_cart_quantity_kind_only_treats_int_zero_as_remove() -> None:
+    assert genie._add_to_cart_quantity_kind("add_to_cart", {"dish_id": "r1-veg", "quantity": 0}) == "remove"
+    for qty in (False, True, "0", 0.0, "2", 2.0, -1, 1, None):
+        assert genie._add_to_cart_quantity_kind("add_to_cart", {"dish_id": "r1-veg", "quantity": qty}) == "add"
+    assert genie._add_to_cart_quantity_kind("add_to_cart", {"dish_id": "r1-veg"}) == "add"
+    assert genie._add_to_cart_quantity_kind("add_to_cart", None) == "add"
+    assert genie._add_to_cart_quantity_kind("view_cart", {}) is None
 
 
 def test_t09_remove_it_clears_cart_and_handles_empty_or_ambiguous(

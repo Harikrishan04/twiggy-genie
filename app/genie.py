@@ -972,17 +972,14 @@ def _error_event_from_exception(exc: Exception) -> dict[str, Any]:
 
 
 def _add_to_cart_quantity_kind(name: str, args: dict[str, Any] | None) -> str | None:
-    """Classify add_to_cart calls as 'add' (quantity > 0), 'remove' (quantity == 0), or None."""
-    if name != "add_to_cart" or not isinstance(args, dict):
+    """Classify add_to_cart as 'remove' only for integer 0, else 'add'; non-cart calls return None."""
+    if name != "add_to_cart":
         return None
-    qty = args.get("quantity")
-    if isinstance(qty, bool) or not isinstance(qty, int):
-        return None
-    if qty > 0:
-        return "add"
-    if qty == 0:
-        return "remove"
-    return None
+    if isinstance(args, dict):
+        qty = args.get("quantity")
+        if type(qty) is int and qty == 0:
+            return "remove"
+    return "add"
 
 
 def _order_tool_calls_adds_first(
@@ -996,7 +993,7 @@ def _order_tool_calls_adds_first(
             try:
                 kind = _add_to_cart_quantity_kind(name, parse_tool_arguments(raw_args))
             except (ValueError, json.JSONDecodeError):
-                kind = None
+                kind = "add"
         kinds.append(kind)
     if "add" not in kinds or "remove" not in kinds:
         return tool_calls
@@ -1149,6 +1146,8 @@ async def run_genie_turn(
                     try:
                         parsed_args = parse_tool_arguments(raw_args)
                     except (ValueError, json.JSONDecodeError) as exc:
+                        if name == "add_to_cart":
+                            add_failed_this_turn = True
                         error_payload = {"error": f"Invalid JSON arguments: {exc}"}
                         yield {"type": "tool_call", "id": call_id, "name": name, "arguments": {}}
                         yield {
