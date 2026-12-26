@@ -1521,7 +1521,7 @@ def _order_tool_calls_adds_first(
     ]
 
 
-_SENTENCE_BOUNDARY_RE = re.compile(r"([.!?]+)(\s+)|\n+")
+_SENTENCE_BOUNDARY_RE = re.compile(r"([.!?]+)(\s+)")
 _ABBREVIATIONS = frozenset(
     {"rs", "mr", "mrs", "ms", "dr", "prof", "st", "e.g", "i.e", "etc", "vs"}
 )
@@ -1547,14 +1547,6 @@ def _pop_complete_sentences(buffer: str) -> tuple[list[str], str]:
         sentences.append(buffer[start : match.end()])
         start = match.end()
     return sentences, buffer[start:]
-
-
-def _is_false_claim_sentence(sentence: str, prev_sentence: str) -> bool:
-    if claims_order_placed_or_confirmed(sentence):
-        return True
-    if prev_sentence and claims_order_placed_or_confirmed(prev_sentence + sentence):
-        return True
-    return False
 
 
 def _not_placed_reply(has_pending_preview: bool) -> str:
@@ -1870,7 +1862,6 @@ async def run_genie_turn(
                     content_parts: list[str] = []
                     assembled_calls: dict[int, dict[str, Any]] = {}
                     sentence_buf = ""
-                    prev_sentence = ""
                     saw_tool_calls = False
                     suppress_deltas = turn_preview is not None
 
@@ -1892,19 +1883,19 @@ async def run_genie_turn(
                             if not suppress_deltas and not guard_triggered:
                                 sentence_buf += delta_content
                                 ready, sentence_buf = _pop_complete_sentences(sentence_buf)
-                                for sentence in ready:
-                                    if _is_false_claim_sentence(sentence, prev_sentence):
+                                if ready:
+                                    if claims_order_placed_or_confirmed("".join(content_parts)):
                                         guard_triggered = True
                                         sentence_buf = ""
-                                        break
-                                    prev_sentence = sentence
-                                    yield {"type": "delta", "text": sentence}
+                                    else:
+                                        for sentence in ready:
+                                            yield {"type": "delta", "text": sentence}
 
                     content = "".join(content_parts)
                     tool_calls = _finalize_tool_calls(assembled_calls)
 
                     if not suppress_deltas and not guard_triggered and not saw_tool_calls and sentence_buf:
-                        if _is_false_claim_sentence(sentence_buf, prev_sentence):
+                        if claims_order_placed_or_confirmed(content):
                             guard_triggered = True
                         else:
                             yield {"type": "delta", "text": sentence_buf}

@@ -20,6 +20,7 @@ from test_genie import (  # noqa: F401
 )
 from test_mcp import _issue_eval_token, mcp_catalog  # noqa: F401
 from test_t09_t10 import _order_rows, _seed_cart, _user_id
+from test_yes_confirm import _preview_turn
 
 
 INDEX_HTML = Path(__file__).resolve().parent.parent / "app" / "static" / "index.html"
@@ -114,7 +115,15 @@ def test_stream_buffers_by_sentence_and_preserves_abbreviations_and_prices() -> 
     assert remainder == ""
 
     sentences, remainder = genie._pop_complete_sentences("First line\nSecond")
-    assert sentences == ["First line\n"]
+    assert sentences == []
+    assert remainder == "First line\nSecond"
+
+    sentences, remainder = genie._pop_complete_sentences("First line\n\nSecond\n")
+    assert sentences == []
+    assert remainder == "First line\n\nSecond\n"
+
+    sentences, remainder = genie._pop_complete_sentences("First line.\nSecond")
+    assert sentences == ["First line.\n"]
     assert remainder == "Second"
 
 
@@ -415,6 +424,99 @@ def test_streamed_preview_turn_keeps_python_reply_only(
     assert _order_rows(auth_database, uid) == []
 
 
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["Your order\n", "is confirmed!"],
+        ["Your order\n", "has been\n", "placed."],
+        ["Your order\n", "has been\n", "placed!\n", "Enjoy."],
+        ["I've placed\n", "your order.\n"],
+        ["Order\n", "confirmed.\n"],
+        ["Your order\n", "is now\n", "confirmed. ", "Enjoy."],
+        ["Your order ", "\nhas ", "been\n", "placed! ", "Enjoy."],
+        ["Done! ", "Your order\n", "has been\n", "placed."],
+        ["Great! ", "Your order\n", "is\n", "confirmed!"],
+        ["Done!\n", "Your order\n", "is\n", "booked."],
+        ["Order #123\n", "has been\n", "successfully\n", "placed."],
+        ["Sure! Your order is confirmed. ", "Enjoy your meal."],
+        ["Order ", "is ", "conf", "irmed!\n", "Enjoy."],
+        ["Your order ", "is already ", "submitted. "],
+    ],
+)
+def test_false_claim_newline_and_multi_piece_chunks_never_emit_claim_delta(
+    server_url: str,
+    mcp_catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[str],
+) -> None:
+    token = _issue_eval_token(server_url)
+    fake = StreamingFakeLLMClient([[_text_chunk(chunk) for chunk in chunks]])
+    _install_fake_llm(monkeypatch, fake)
+
+    resp = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "haan"}]},
+        timeout=10,
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    deltas = [e["text"] for e in events if e["type"] == "delta"]
+    assert all(not genie.claims_order_placed_or_confirmed(d) for d in deltas)
+    assert not genie.claims_order_placed_or_confirmed("".join(deltas))
+
+    assistants = [e["text"] for e in events if e["type"] == "assistant"]
+    assert assistants == [genie.NO_PENDING_PREVIEW_NOT_PLACED_REPLY]
+
+
+def test_false_claim_with_pending_preview_returns_pending_not_placed_reply(
+    server_url: str,
+    mcp_catalog: None,
+    auth_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = _issue_eval_token(server_url, diet="veg", allergens=[], budget=500)
+    uid = _user_id(server_url, token)
+    conv_id = str(uuid4())
+    _seed_cart(server_url, token, "r1-veg", 1)
+    _preview_turn(server_url, token, conv_id, monkeypatch)
+
+    fake = StreamingFakeLLMClient(
+        [
+            [
+                _text_chunk("Your order\n"),
+                _text_chunk("has been\n"),
+                _text_chunk("placed! "),
+                _text_chunk("Enjoy."),
+            ]
+        ]
+    )
+    _install_fake_llm(monkeypatch, fake)
+
+    resp = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={
+            "conversation_id": conv_id,
+            "messages": [
+                {"role": "user", "content": "preview my order"},
+                {"role": "assistant", "content": "Preview ready."},
+                {"role": "user", "content": "maybe later"},
+            ],
+        },
+        timeout=10,
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    deltas = [e["text"] for e in events if e["type"] == "delta"]
+    assert deltas == []
+    assistants = [e["text"] for e in events if e["type"] == "assistant"]
+    assert assistants == [genie.PENDING_PREVIEW_NOT_PLACED_REPLY]
+    assert _order_rows(auth_database, uid) == []
+
+
 def test_index_html_handles_delta_events_safely() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
     assert 'event.type === "delta"' in html
@@ -422,3 +524,6 @@ def test_index_html_handles_delta_events_safely() -> None:
     assert "streamBubble.textContent += text;" in html
     assert "streamBubble.textContent = event.text;" in html
     assert "clearStreamBubble();" in html
+    assert 'event.type === "error") {\n        clearStreamBubble();' in html
+    assert 'event.type === "done") {\n        clearStreamBubble();' in html
+    assert "finally {\n        clearStreamBubble();" in html

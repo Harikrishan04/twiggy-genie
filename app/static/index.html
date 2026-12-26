@@ -1811,11 +1811,11 @@
       } else if (event.type === "status") {
         setStatus(streamStatus, event.text || "Genie is thinking...");
       } else if (event.type === "error") {
-        streamBubble = null;
+        clearStreamBubble();
         setStatus(streamStatus, "");
         addBanner("error", event.detail || "Something went wrong.");
       } else if (event.type === "done") {
-        streamBubble = null;
+        clearStreamBubble();
         setStatus(streamStatus, "");
       }
     }
@@ -1870,6 +1870,7 @@
       } catch (err) {
         addBanner("error", "Network error while streaming chat.");
       } finally {
+        clearStreamBubble();
         streaming = false;
         sendBtn.disabled = false;
         setStatus(streamStatus, "");
