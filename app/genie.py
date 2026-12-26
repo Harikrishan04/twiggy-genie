@@ -2,10 +2,12 @@
 
 import asyncio
 import copy
+import hashlib
 import json
 import logging
 import os
 import re
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -29,8 +31,10 @@ MAX_HISTORY_USER_TURNS = 3
 MAX_LLM_RESTAURANTS = 3
 MAX_LLM_DISHES = 8
 MAX_LLM_ORDER_EVENTS = 5
+MAX_CACHED_CHATS = 500
 TARGET_REQUEST_TOKENS = 3000
 OMITTED_TOOL_NOTE = '{"note":"older tool result omitted"}'
+_LAST_SHOWN_OPTIONS: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
 EXCLUDED_TOOLS = frozenset({"place_order"})
 FORBIDDEN_PREVIEW_ARGS = frozenset({"acknowledge_high_value", "acknowledge_over_budget"})
 PLACEHOLDER_VALUES = frozenset({"", "replace-me", "replace-with-a-tool-calling-model"})
@@ -235,6 +239,29 @@ def _raise_llm_error(exc: Exception) -> None:
     raise exc
 
 
+def _is_tool_use_failed(exc: Exception) -> bool:
+    """Return True when an LLM HTTP 400 error reports tool_use_failed."""
+    if not isinstance(exc, openai.APIStatusError) or exc.status_code != 400:
+        return False
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and code.lower() == "tool_use_failed":
+        return True
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            err_code = err.get("code")
+            if isinstance(err_code, str) and err_code.lower() == "tool_use_failed":
+                return True
+            err_msg = err.get("message")
+            if isinstance(err_msg, str) and "tool_use_failed" in err_msg.lower():
+                return True
+        body_code = body.get("code")
+        if isinstance(body_code, str) and body_code.lower() == "tool_use_failed":
+            return True
+    return "tool_use_failed" in str(exc).lower()
+
+
 async def call_llm_with_retry(
     llm_client: Any,
     *,
@@ -247,7 +274,7 @@ async def call_llm_with_retry(
     max_completion_tokens: int = MAX_COMPLETION_TOKENS,
     reasoning_effort: str = REASONING_EFFORT,
 ) -> Any:
-    """Call chat.completions.create with bounded retries on HTTP 429 rate limits."""
+    """Call chat.completions.create with bounded 429 retries and one retry on tool_use_failed."""
     kwargs = _build_llm_kwargs(
         model=model,
         messages=messages,
@@ -255,7 +282,9 @@ async def call_llm_with_retry(
         max_completion_tokens=max_completion_tokens,
         reasoning_effort=reasoning_effort,
     )
-    for attempt in range(max_retries + 1):
+    tool_use_retried = False
+    attempt = 0
+    while True:
         try:
             return await llm_client.chat.completions.create(**kwargs)
         except openai.RateLimitError as exc:
@@ -266,18 +295,46 @@ async def call_llm_with_retry(
                 ) from exc
             delay = _retry_after_seconds(exc, attempt, base_delay)
             await sleep_fn(delay)
-        except (openai.APITimeoutError, openai.APIConnectionError, openai.APIStatusError) as exc:
+            attempt += 1
+        except openai.APIStatusError as exc:
+            if not tool_use_retried and _is_tool_use_failed(exc):
+                tool_use_retried = True
+                continue
             _raise_llm_error(exc)
-    raise services.ServiceError(429, "LLM rate limit reached; please try again shortly")
+        except (openai.APITimeoutError, openai.APIConnectionError) as exc:
+            _raise_llm_error(exc)
+
+
+def _allow_null(schema: dict[str, Any]) -> dict[str, Any]:
+    """Allow JSON null on a compacted parameter schema."""
+    updated = dict(schema)
+    schema_type = updated.get("type")
+    if isinstance(schema_type, str):
+        if schema_type != "null":
+            updated["type"] = [schema_type, "null"]
+    elif isinstance(schema_type, list):
+        if "null" not in schema_type:
+            updated["type"] = [*schema_type, "null"]
+    elif isinstance(updated.get("anyOf"), list):
+        if not any(isinstance(b, dict) and b.get("type") == "null" for b in updated["anyOf"]):
+            updated["anyOf"] = [*updated["anyOf"], {"type": "null"}]
+    enum = updated.get("enum")
+    if isinstance(enum, list) and None not in enum:
+        updated["enum"] = [*enum, None]
+    return updated
 
 
 def _compact_schema(node: Any) -> Any:
-    """Strip titles, output schemas, and nullable anyOf verbosity from a JSON schema."""
+    """Strip titles, output schemas, and verbose anyOf while preserving nullability."""
     if isinstance(node, list):
         return [_compact_schema(item) for item in node]
     if not isinstance(node, dict):
         return node
     if "anyOf" in node and isinstance(node["anyOf"], list):
+        has_null = any(
+            isinstance(branch, dict) and branch.get("type") == "null"
+            for branch in node["anyOf"]
+        )
         non_null = [
             branch
             for branch in node["anyOf"]
@@ -289,7 +346,10 @@ def _compact_schema(node: Any) -> Any:
                 if k in ("anyOf", "title", "default", "description", "outputSchema", "output_schema"):
                     continue
                 merged[k] = v
-            return _compact_schema(merged)
+            compacted = _compact_schema(merged)
+            if has_null and isinstance(compacted, dict):
+                compacted = _allow_null(compacted)
+            return compacted
     out: dict[str, Any] = {}
     for key, value in node.items():
         if key in ("title", "outputSchema", "output_schema", "$defs", "definitions"):
@@ -312,10 +372,17 @@ def mcp_tools_to_openai(mcp_tools: list[Any]) -> list[dict[str, Any]]:
         if tool.name in EXCLUDED_TOOLS:
             continue
         schema = _compact_schema(copy.deepcopy(tool.input_schema or {"type": "object", "properties": {}}))
+        required_set = (
+            set(schema["required"])
+            if isinstance(schema.get("required"), list)
+            else set()
+        )
         if isinstance(schema.get("properties"), dict):
             for prop_name, prop_schema in schema["properties"].items():
                 if isinstance(prop_schema, dict):
                     prop_schema.pop("description", None)
+                    if prop_name not in required_set:
+                        prop_schema = _allow_null(prop_schema)
                     schema["properties"][prop_name] = prop_schema
         raw_desc = (tool.description or "").strip()
         one_line_desc = COMPACT_TOOL_DESCRIPTIONS.get(
@@ -404,10 +471,10 @@ def apply_remembered_limits(
 
 
 def sanitize_tool_call(name: str, args: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    """Block excluded tools and strip consent flags the LLM is never allowed to set."""
+    """Block excluded tools, drop null arguments, and strip consent flags the LLM cannot set."""
     if name in EXCLUDED_TOOLS:
         return None, f"Tool '{name}' is not available to the assistant; the user must click Confirm"
-    clean = dict(args)
+    clean = {key: value for key, value in args.items() if value is not None}
     if name == "preview_order":
         for flag in FORBIDDEN_PREVIEW_ARGS:
             clean.pop(flag, None)
@@ -632,11 +699,107 @@ async def place_order_via_mcp(
     return payload
 
 
-def _trim_conversation_for_llm(convo: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _chat_options_key(user_id: UUID | None, user_token: str) -> str:
+    if user_id is not None:
+        return f"user:{user_id}"
+    return f"token:{hashlib.sha256(user_token.encode('utf-8')).hexdigest()}"
+
+
+def get_shown_options(key: str) -> list[dict[str, Any]]:
+    """Return a copy of the last shown dish options for a user chat."""
+    options = _LAST_SHOWN_OPTIONS.get(key)
+    if not options:
+        return []
+    _LAST_SHOWN_OPTIONS.move_to_end(key)
+    return [dict(item) for item in options]
+
+
+def set_shown_options(key: str, options: list[dict[str, Any]]) -> None:
+    """Save or clear the last shown dish options for a user chat (bounded LRU)."""
+    if not options:
+        _LAST_SHOWN_OPTIONS.pop(key, None)
+        return
+    _LAST_SHOWN_OPTIONS[key] = [dict(item) for item in options]
+    _LAST_SHOWN_OPTIONS.move_to_end(key)
+    while len(_LAST_SHOWN_OPTIONS) > MAX_CACHED_CHATS:
+        _LAST_SHOWN_OPTIONS.popitem(last=False)
+
+
+def clear_shown_options(key: str) -> None:
+    """Remove stored dish options for a user chat."""
+    _LAST_SHOWN_OPTIONS.pop(key, None)
+
+
+def extract_shown_options(name: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build numbered dish options (number, dish_id, name, restaurant) from a compact tool result."""
+    options: list[dict[str, Any]] = []
+    if name == "search_restaurants":
+        restaurants = payload.get("restaurants")
+        if not isinstance(restaurants, list):
+            return []
+        for rest in restaurants:
+            if not isinstance(rest, dict):
+                continue
+            rest_name = str(rest.get("name") or "")
+            dishes = rest.get("dishes")
+            if not isinstance(dishes, list):
+                continue
+            for dish in dishes:
+                if not isinstance(dish, dict) or not dish.get("id"):
+                    continue
+                options.append(
+                    {
+                        "number": len(options) + 1,
+                        "dish_id": str(dish["id"]),
+                        "name": str(dish.get("name") or ""),
+                        "restaurant": rest_name,
+                    }
+                )
+    elif name == "get_menu":
+        rest_name = str(payload.get("name") or "")
+        dishes = payload.get("dishes")
+        if not isinstance(dishes, list):
+            return []
+        for dish in dishes:
+            if not isinstance(dish, dict) or not dish.get("id"):
+                continue
+            options.append(
+                {
+                    "number": len(options) + 1,
+                    "dish_id": str(dish["id"]),
+                    "name": str(dish.get("name") or ""),
+                    "restaurant": rest_name,
+                }
+            )
+    return options[:MAX_LLM_DISHES]
+
+
+def format_shown_options(options: list[dict[str, Any]]) -> str:
+    """Format saved dish options concisely so the model uses real dish_id values."""
+    if not options:
+        return ""
+    lines = ["Shown options (use dish_id for add_to_cart; never use price or number):"]
+    for opt in options:
+        lines.append(
+            f"{opt['number']}. dish_id={opt['dish_id']} | {opt['name']} | {opt['restaurant']}"
+        )
+    return "\n".join(lines)
+
+
+def _trim_conversation_for_llm(
+    convo: list[dict[str, Any]],
+    shown_options: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Keep system prompt, last 3 user turns, and replace older tool results with a short note."""
     if not convo:
         return []
-    system_msgs = [msg for msg in convo if msg.get("role") == "system"]
+    system_msgs = [dict(msg) for msg in convo if msg.get("role") == "system"]
+    if shown_options:
+        options_text = format_shown_options(shown_options)
+        if system_msgs:
+            system_msgs[0]["content"] = f"{system_msgs[0]['content']}\n\n{options_text}"
+        else:
+            system_msgs.append({"role": "system", "content": options_text})
     rest = [msg for msg in convo if msg.get("role") != "system"]
 
     user_indices = [idx for idx, msg in enumerate(rest) if msg.get("role") == "user"]
@@ -711,6 +874,7 @@ async def run_genie_turn(
     mcp_url: str,
     user_token: str,
     messages: list[ChatMessage],
+    user_id: UUID | None = None,
     llm_client: Any | None = None,
     model: str | None = None,
     max_steps: int = MAX_STEPS,
@@ -733,13 +897,17 @@ async def run_genie_turn(
 
         convo = _build_conversation(messages)
         remembered_limits = extract_user_limits(messages)
+        options_key = _chat_options_key(user_id, user_token)
+        if len(messages) == 1:
+            clear_shown_options(options_key)
+        shown_options = get_shown_options(options_key)
         async with Client(mcp_url, auth=BearerAuth(user_token)) as mcp_client:
             listed = await mcp_client.list_tools()
             allowed_tools = mcp_tools_to_openai(listed.tools)
             allowed_names = {tool["function"]["name"] for tool in allowed_tools}
 
             for step in range(1, max_steps + 1):
-                llm_messages = _trim_conversation_for_llm(convo)
+                llm_messages = _trim_conversation_for_llm(convo, shown_options=shown_options)
                 _log_request_sizes(step, llm_messages, allowed_tools)
                 kwargs = _build_llm_kwargs(
                     model=active_model,
@@ -747,7 +915,9 @@ async def run_genie_turn(
                     tools=allowed_tools,
                 )
                 response = None
-                for attempt in range(max_retries + 1):
+                tool_use_retried = False
+                attempt = 0
+                while True:
                     try:
                         response = await active_client.chat.completions.create(**kwargs)
                         break
@@ -765,7 +935,13 @@ async def run_genie_turn(
                         )
                         yield {"type": "status", "text": wait_label}
                         await sleep_fn(delay)
-                    except (openai.APITimeoutError, openai.APIConnectionError, openai.APIStatusError) as exc:
+                        attempt += 1
+                    except openai.APIStatusError as exc:
+                        if not tool_use_retried and _is_tool_use_failed(exc):
+                            tool_use_retried = True
+                            continue
+                        _raise_llm_error(exc)
+                    except (openai.APITimeoutError, openai.APIConnectionError) as exc:
                         _raise_llm_error(exc)
                 if response is None:
                     raise services.ServiceError(
@@ -870,6 +1046,9 @@ async def run_genie_turn(
 
                     payload, is_error = await _run_mcp_tool(mcp_client, name, sanitized_args or {})
                     llm_payload = _llm_safe_tool_payload(name, payload, is_error)
+                    if not is_error and name in ("search_restaurants", "get_menu"):
+                        shown_options = extract_shown_options(name, llm_payload)
+                        set_shown_options(options_key, shown_options)
                     ui_payload = _ui_safe_tool_payload(payload)
                     yield {
                         "type": "tool_result",

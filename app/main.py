@@ -149,14 +149,16 @@ def cancel_order(order_id: UUID, user_id: UserId) -> services.Order:
 async def chat(
     data: genie.ChatInput,
     request: Request,
-    token: UserToken,
+    auth: Annotated[tuple[UUID, str], Depends(current_auth)],
 ) -> StreamingResponse:
+    user_id, token = auth
     mcp_url = _mcp_url(request)
 
     async def event_stream() -> AsyncIterator[str]:
         async for event in genie.run_genie_turn(
             mcp_url=mcp_url,
             user_token=token,
+            user_id=user_id,
             messages=data.messages,
         ):
             yield genie.format_sse(event)

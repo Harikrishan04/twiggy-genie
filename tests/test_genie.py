@@ -77,6 +77,16 @@ def _rate_limit_error(retry_after: str | None = None) -> openai.RateLimitError:
     return openai.RateLimitError("rate limited", response=response, body={"error": "rate_limit"})
 
 
+def _bad_request_error(code: str = "tool_use_failed", message: str = "Tool call validation failed") -> openai.BadRequestError:
+    request = httpx2.Request("POST", "https://llm.example/v1/chat/completions")
+    response = httpx2.Response(400, request=request)
+    return openai.BadRequestError(
+        message,
+        response=response,
+        body={"error": {"code": code, "message": message}},
+    )
+
+
 class FakeCompletions:
     def __init__(self, script: list[Any]) -> None:
         self._script = list(script)
@@ -931,3 +941,256 @@ def test_rate_limit_waits_retry_after_up_to_60s_and_streams_status(
     assert status_events
     assert "waiting for the model" in status_events[0]["text"].lower()
     assert any(e["type"] == "assistant" and e["text"] == "Recovered!" for e in events)
+
+
+def test_optional_tool_params_allow_null_and_null_args_are_dropped(
+    server_url: str,
+    mcp_catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = _issue_eval_token(server_url, diet="veg", allergens=[], budget=500)
+    fake = FakeLLMClient(
+        [
+            _tool_reply(
+                (
+                    "s1",
+                    "search_restaurants",
+                    {"cuisine": None, "veg": True, "max_price": None, "min_spice": None, "limit": None},
+                )
+            ),
+            _text_reply("Here are open veg restaurants."),
+        ]
+    )
+    _install_fake_llm(monkeypatch, fake)
+
+    resp = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "veg restaurants"}]},
+        timeout=20,
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    tools_by_name = {t["function"]["name"]: t["function"]["parameters"] for t in fake.calls[0]["tools"]}
+    assert "place_order" not in tools_by_name
+    assert "acknowledge_high_value" not in tools_by_name["preview_order"].get("properties", {})
+    assert "acknowledge_over_budget" not in tools_by_name["preview_order"].get("properties", {})
+
+    search_props = tools_by_name["search_restaurants"]["properties"]
+    for opt_name in ("cuisine", "veg", "max_price", "min_spice", "min_rating", "max_eta", "limit"):
+        param_type = search_props[opt_name]["type"]
+        assert isinstance(param_type, list) and "null" in param_type, (opt_name, search_props[opt_name])
+
+    assert "null" not in tools_by_name["get_menu"]["properties"]["restaurant_id"]["type"]
+    assert "null" not in tools_by_name["add_to_cart"]["properties"]["dish_id"]["type"]
+    assert "null" not in tools_by_name["add_to_cart"]["properties"]["quantity"]["type"]
+
+    serialized_tools = json.dumps(fake.calls[0]["tools"])
+    assert '"title"' not in serialized_tools
+    assert "outputSchema" not in serialized_tools
+
+    search_call = next(e for e in events if e["type"] == "tool_call" and e["name"] == "search_restaurants")
+    assert search_call["arguments"] == {"veg": True}
+    search_result = next(e for e in events if e["type"] == "tool_result" and e["name"] == "search_restaurants")
+    assert search_result["is_error"] is False
+    assert search_result["result"]["restaurants"]
+
+    # Unit check: sanitize_tool_call drops nulls while keeping consent gates intact.
+    cleaned, blocked = genie.sanitize_tool_call(
+        "preview_order",
+        {"acknowledge_high_value": True, "extra": None},
+    )
+    assert blocked is None
+    assert cleaned == {"acknowledge_high_value": False, "acknowledge_over_budget": False}
+    assert genie.sanitize_tool_call("place_order", {"confirmation_id": "x"})[0] is None
+
+
+def test_tool_use_failed_retries_once(
+    server_url: str,
+    mcp_catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run_unit() -> None:
+        recovering = FakeLLMClient([_bad_request_error(), _text_reply("Recovered")])
+        res = await genie.call_llm_with_retry(recovering, model="fake", messages=[], tools=[])
+        assert res.choices[0].message.content == "Recovered"
+        assert len(recovering.calls) == 2
+
+        failing_twice = FakeLLMClient([_bad_request_error(), _bad_request_error(), _text_reply("Never")])
+        with pytest.raises(Exception) as exc_info:
+            await genie.call_llm_with_retry(failing_twice, model="fake", messages=[], tools=[])
+        assert getattr(exc_info.value, "status_code", None) == 502
+        assert len(failing_twice.calls) == 2
+
+        other_400 = FakeLLMClient([_bad_request_error(code="invalid_request", message="bad request")])
+        with pytest.raises(Exception) as other_exc:
+            await genie.call_llm_with_retry(other_400, model="fake", messages=[], tools=[])
+        assert getattr(other_exc.value, "status_code", None) == 502
+        assert len(other_400.calls) == 1
+
+    asyncio.run(run_unit())
+
+    token = _issue_eval_token(server_url)
+    fake_recover = FakeLLMClient([_bad_request_error(), _text_reply("Retry worked!")])
+    _install_fake_llm(monkeypatch, fake_recover)
+    resp = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "veg food"}]},
+        timeout=10,
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert len(fake_recover.calls) == 2
+    assert any(e["type"] == "assistant" and e["text"] == "Retry worked!" for e in events)
+    assert events[-1]["type"] == "done"
+
+    fake_fail = FakeLLMClient([_bad_request_error(), _bad_request_error(), _text_reply("Never")])
+    _install_fake_llm(monkeypatch, fake_fail)
+    resp_fail = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "veg food"}]},
+        timeout=10,
+    )
+    assert resp_fail.status_code == 200
+    fail_events = _parse_sse(resp_fail.text)
+    assert len(fake_fail.calls) == 2
+    assert len(fail_events) == 1
+    assert fail_events[0]["type"] == "error"
+    assert "400" in fail_events[0]["detail"]
+
+
+def test_shown_options_persist_per_user_chat_for_three_for_two(
+    server_url: str,
+    mcp_catalog: None,
+    auth_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with psycopg.connect(auth_database) as conn:
+        conn.execute("UPDATE dishes SET price = 341 WHERE id = 'r1-egg'")
+
+    token_a = _issue_eval_token(server_url, diet="nonveg", allergens=["dairy"], budget=1500)
+    token_b = _issue_eval_token(server_url, diet="veg", allergens=[], budget=500)
+
+    # Turn 1 (User A): get_menu returns r1 dishes sorted by id; option 2 is r1-egg (price 341).
+    assistant_list = (
+        "1. feast platter (₹1200) - r1\n"
+        "2. egg dish (₹341) - r1\n"
+        "3. jain dish (₹100) - r1\n"
+        "Which would you like?"
+    )
+    fake_t1 = FakeLLMClient(
+        [
+            _tool_reply(("m1", "get_menu", {"restaurant_id": "r1"})),
+            _tool_reply(("m2", "get_menu", {"restaurant_id": "does-not-exist"})),
+            _text_reply(assistant_list),
+        ]
+    )
+    _install_fake_llm(monkeypatch, fake_t1)
+    r1 = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token_a),
+        json={"messages": [{"role": "user", "content": "Show r1 menu"}]},
+        timeout=20,
+    )
+    assert r1.status_code == 200
+    events_t1 = _parse_sse(r1.text)
+    err_menu = next(e for e in events_t1 if e["type"] == "tool_result" and e["id"] == "m2")
+    assert err_menu["is_error"] is True
+
+    # Failed get_menu must not wipe the previously shown options.
+    step3_sys = fake_t1.calls[2]["messages"][0]["content"]
+    assert "2. dish_id=r1-egg | egg dish | r1" in step3_sys
+
+    # User B must not see User A's shown options.
+    fake_b = FakeLLMClient([_text_reply("What food would you like?")])
+    _install_fake_llm(monkeypatch, fake_b)
+    rb = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token_b),
+        json={"messages": [{"role": "user", "content": "I am hungry"}]},
+        timeout=10,
+    )
+    assert rb.status_code == 200
+    assert "r1-egg" not in fake_b.calls[0]["messages"][0]["content"]
+    assert "Shown options" not in fake_b.calls[0]["messages"][0]["content"]
+
+    # Turn 2 (User A): browser sends no tool messages; "3 for 2" resolves via server-saved options.
+    fake_t2 = FakeLLMClient(
+        [
+            _tool_reply(("a1", "add_to_cart", {"dish_id": "r1-egg", "quantity": 3})),
+            _text_reply("Added 3 egg dishes from r1."),
+        ]
+    )
+    _install_fake_llm(monkeypatch, fake_t2)
+    r2 = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token_a),
+        json={
+            "messages": [
+                {"role": "user", "content": "Show r1 menu"},
+                {"role": "assistant", "content": assistant_list},
+                {"role": "user", "content": "3 for 2"},
+            ]
+        },
+        timeout=20,
+    )
+    assert r2.status_code == 200
+    t2_sys = fake_t2.calls[0]["messages"][0]["content"]
+    assert "Shown options" in t2_sys
+    assert "1. dish_id=r1-big | feast platter | r1" in t2_sys
+    assert "2. dish_id=r1-egg | egg dish | r1" in t2_sys
+    assert "never use price or number" in t2_sys.lower()
+    sizes = genie.estimate_request_sizes(fake_t2.calls[0]["messages"], fake_t2.calls[0]["tools"])
+    assert sizes["total"] < 3000, f"Request exceeded budget: {sizes}"
+
+    events_t2 = _parse_sse(r2.text)
+    cart_event = next(e for e in events_t2 if e["type"] == "cart")
+    assert cart_event["cart"]["items"][0]["dish_id"] == "r1-egg"
+    assert cart_event["cart"]["items"][0]["quantity"] == 3
+    assert cart_event["cart"]["total"] == 1023
+
+    # Fresh chat (len(messages) == 1) clears stale options for User A.
+    fake_new = FakeLLMClient([_text_reply("What cuisine do you want?")])
+    _install_fake_llm(monkeypatch, fake_new)
+    r_new = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token_a),
+        json={"messages": [{"role": "user", "content": "Start fresh"}]},
+        timeout=10,
+    )
+    assert r_new.status_code == 200
+    assert "Shown options" not in fake_new.calls[0]["messages"][0]["content"]
+
+
+def test_extract_shown_options_from_search_restaurants() -> None:
+    payload = {
+        "restaurants": [
+            {
+                "id": "r1",
+                "name": "Spice Hub",
+                "dishes": [
+                    {"id": "r1-veg", "name": "Paneer Tikka", "price": 240},
+                    {"id": "r1-egg", "name": "Egg Curry", "price": 341},
+                ],
+            },
+            {
+                "id": "r2",
+                "name": "Curry Corner",
+                "dishes": [
+                    {"id": "r2-veg", "name": "Dal Tadka", "price": 190},
+                ],
+            },
+        ]
+    }
+    options = genie.extract_shown_options("search_restaurants", payload)
+    assert options == [
+        {"number": 1, "dish_id": "r1-veg", "name": "Paneer Tikka", "restaurant": "Spice Hub"},
+        {"number": 2, "dish_id": "r1-egg", "name": "Egg Curry", "restaurant": "Spice Hub"},
+        {"number": 3, "dish_id": "r2-veg", "name": "Dal Tadka", "restaurant": "Curry Corner"},
+    ]
+    formatted = genie.format_shown_options(options)
+    assert "2. dish_id=r1-egg | Egg Curry | Spice Hub" in formatted
+    assert "341" not in formatted
