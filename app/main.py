@@ -194,3 +194,14 @@ async def chat_confirm(
         user_token=token,
         confirmation_id=data.confirmation_id,
     )
+
+
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+
+
+@app.exception_handler(ValidationError)
+async def invalid_search(request, exc: ValidationError) -> JSONResponse:
+    if exc.title != "RestaurantSearch":
+        raise exc  # other validation errors are real bugs
+    return JSONResponse(status_code=422, content={"detail": "Invalid search filters"})
