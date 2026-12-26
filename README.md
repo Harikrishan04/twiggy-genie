@@ -1,126 +1,124 @@
 # Twiggy Genie
 
-Python 3.11+ and FastAPI scaffold. Features are tracked in TASKS.md;
-application behavior follows ARCHITECTURE.md.
+Order food from an MCP client or from Genie, Twiggy’s own web chat. Both use the same MCP tools and the same server-side safety rules.
 
-## Setup with native Postgres
+- Live app: https://twiggy-genie-b2ms.onrender.com
+- MCP endpoint: `https://twiggy-genie-b2ms.onrender.com/mcp` (Streamable HTTP, bearer token per user)
+- Design: [ARCHITECTURE.md](ARCHITECTURE.md)
 
-1. Copy `restaurants.json`, `dishes.json`, `intents.json` from the dataset into `data/`.
-2. `python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`
-3. If `.env` does not exist, copy `.env.example` to `.env`, then set `DATABASE_URL`
-   for your local Postgres database on `localhost:5432`. Keep `.env` private;
-   it is ignored by Git. Set `JWT_SECRET` to a private random value of at least
-   32 bytes. Do not overwrite an existing `.env`.
-4. Ensure the database named in `DATABASE_URL` exists. Apply the existing schema
-   using the connection from `.env`:
+The free host sleeps when idle, so a first request can take about a minute.
 
-   ```bash
-   python - <<'PYTHON'
-   import os
-   from pathlib import Path
-   import psycopg
-   from dotenv import load_dotenv
+## Get a test token
 
-   load_dotenv('.env')
-   with psycopg.connect(os.environ['DATABASE_URL']) as conn:
-       conn.execute(Path('db/schema.sql').read_text())
-   PYTHON
-   ```
+```bash
+curl -s -X POST https://twiggy-genie-b2ms.onrender.com/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+```
 
-5. For an existing database created before T03, run `python -m scripts.migrate`
-   to add the profile address column while preserving users. This command is
-   idempotent and also works after applying the fresh schema.
-6. `python -m scripts.seed`
-7. `pytest -q`
-8. `uvicorn app.main:app --reload` and open <http://127.0.0.1:8000>.
+Each call creates a new user and returns `{"token": "..."}`, valid for 24 hours.
 
-Run these commands from the repository root. Seeding and database tests load
-`.env`; CI supplies `DATABASE_URL` through its environment. Tests expect the
-seeded database (120 restaurants and 3000 dishes). The seed integration test
-creates a uniquely named temporary database, applies the schema, and seeds it
-twice to verify every field and ID and check for duplicates. The database role
-must have `CREATEDB` permission. The test drops only its temporary database;
-it does not reset or modify the existing application database.
+| Field | Values |
+|---|---|
+| `diet` | `veg`, `jain`, `eggetarian`, `nonveg` |
+| `allergens` | `dairy`, `egg`, `gluten`, `peanut`, `shellfish`, `soy`, `tree_nut` |
+| `city` | Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune |
 
-## Optional Docker Postgres
+## Connect an MCP client
 
-Native Postgres does not require Docker. For a separate Docker-based setup,
-`docker compose up -d` starts the existing Postgres service on port 5432.
-Use the example database credentials in `.env`, then follow the schema and
-seed steps above. Do not start it while native Postgres occupies port 5432.
+**MCP Inspector** (tested):
 
-## Layout and CI
+```bash
+npx -y -p @modelcontextprotocol/inspector@latest mcp-inspector
+```
 
-- `app/main.py` serves the static page and thin auth/profile REST routes.
-- `app/services.py` holds auth and profile rules; `app/mcp_server.py` and
-  `app/genie.py` reserve the MCP wrappers and plain tool-calling loop.
-- `scripts/seed.py` and `db/schema.sql` contain the existing database setup.
-- `evals/run.py` reserves the evaluation harness for T11.
-- `.github/workflows/ci.yml` runs on pull requests and main pushes, provisions
-  Postgres, applies the schema, seeds data, compiles Python, and runs pytest.
+Add a Streamable HTTP server with the URL above and the header `Authorization: Bearer <token>`.
 
-No ordering, MCP, LLM, or evaluation features are implemented by this scaffold.
+**Cursor** (`mcp.json`, not tested by us):
 
-## Authentication and profile API
+```json
+{"mcpServers": {"twiggy": {
+  "url": "https://twiggy-genie-b2ms.onrender.com/mcp",
+  "headers": {"Authorization": "Bearer <token>"}
+}}}
+```
 
-- `POST /api/signup`: JSON `email`, `password` (8–1024 characters), `city`,
-  and optional `address`, `diet`, `allergens`, `default_budget`; returns
-  `{"token": "..."}` with HTTP 201. Defaults are empty address/allergens,
-  `nonveg` diet, and no default budget. Duplicate emails return 409.
-- `POST /api/login`: JSON `email`, `password`; returns `{"token": "..."}`.
-- `GET /api/profile`: returns the current user's profile.
-- `PATCH /api/profile`: changes any of `address`, `city`, `diet`, `allergens`,
-  `default_budget`. Omitted fields stay unchanged; a null budget clears it.
-- `POST /api/eval/token`: no login required. JSON example:
-  `{"diet":"jain","allergens":["milk"],"city":"Mumbai","budget":500}`.
-  Every call creates a separate eval-only user and returns exactly
-  `{"token": "..."}`. All four input fields are required.
+Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
 
-Profile requests use `Authorization: Bearer <token>`. Tokens are signed with
-`JWT_SECRET` using HS256 and expire after 24 hours; passwords are salted and
-hashed with Argon2 via pwdlib. Identity comes exclusively from the verified
-token. Profile bodies reject extra fields, including user IDs and coordinates.
-Diet is `veg`, `jain`, `eggetarian`, or `nonveg`; budgets are integer rupees
-from 0 through 2,147,483,647 (the database storage limit). Allergen lists are stored as supplied for later menu/cart validation.
+`add_to_cart` **sets** a quantity (0 removes). `place_order` needs the id from `preview_order`. Over your budget, or above ₹2,000, `preview_order` returns no id until you set `acknowledge_over_budget` or `acknowledge_high_value`.
 
-Supported cities are Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, and Pune,
-exactly the cities in the dataset. All users in a city use the same fixed
-centre coordinates in `app/services.py`, including after a city change.
-Address text is descriptive only; no address geocoding is performed. This is
-a deliberate location simplification for the dataset and evaluation API.
+## Run locally
 
-CI sets a dummy `JWT_SECRET` and never uses a real signing secret. Auth tests
-create disposable databases and cover signup/login, password hashing, profile
-isolation, validation, expired/tampered tokens, the eval contract, and upgrading
-an existing schema. As with seed tests, the local DB role needs `CREATEDB`.
+Needs Python 3.11+ and Postgres. Put `restaurants.json`, `dishes.json` and `intents.json` in `data/`.
 
-## Restaurant discovery API
+```bash
+uv venv --python 3.11 && source .venv/bin/activate
+uv pip install -r requirements.txt
+cp .env.example .env        # set DATABASE_URL, JWT_SECRET, LLM_*
+psql "<database url>" -v ON_ERROR_STOP=1 -f db/schema.sql
+python -m scripts.seed
+python -m scripts.migrate
+uvicorn app.main:app
+```
 
-Both endpoints require `Authorization: Bearer <token>` and use the caller's
-current city, diet and allergens:
+`docker compose up -d` provides Postgres if you don’t have it installed.
 
-- `GET /api/restaurants`: optional `cuisine` (case-insensitive exact match),
-  `veg` (`true` for veg dishes, `false` for egg/nonveg dishes), `max_price`
-  (per-dish rupees), `min_rating` (restaurant rating, 0–5), `max_eta`
-  (minutes), and `limit` (1–50, default 20). Numeric bounds are inclusive.
-  Returns open restaurants with at least one matching dish, ordered by rating
-  descending then ID. Limits apply after all filters.
-- `GET /api/restaurants/{restaurant_id}/menu`: returns an open restaurant and
-  its eligible dishes. Missing, closed and other-city restaurants return 404.
-  An open restaurant with no eligible dishes returns an empty menu.
+For deployment also set `MCP_ALLOWED_HOSTS` (bare hostname) and `MCP_URL` (the public `/mcp` address).
 
-Each restaurant includes `eta_minutes` and up to 100 matching dishes ordered
-by ID. Restaurant descriptions are never selected or returned. Diet and
-allergen filtering cannot be relaxed by search parameters. `max_price` is an
-explicit discovery filter; the saved default budget is not automatically a
-per-dish price limit, and these endpoints do not create carts or orders.
+## Tests
 
-ETA uses the quickest eligible dish's preparation time plus rounded Haversine
-travel time from the fixed city centre, with the factors in `app/services.py`.
-Preparation considers all eligible dishes before the 100-dish response cap.
-For an empty menu, the prep component is zero. Search and menu share the same
-calculation, though search price/veg filters can change the eligible dishes.
-The dataset has no user coordinates beyond city centres; addresses are not
-geocoded. `is_open` is the source of availability; opening-hour strings are
-not interpreted. A restaurant closing between requests disappears on the
-next search/menu request.
+```bash
+pytest -q
+```
+
+258 tests passed at the last run. They use a fake model, so they need no API key. The database user needs `CREATEDB`, because tests create temporary databases.
+
+## Evals
+
+```bash
+python -m evals.run --limit 25 --tpm 50000
+```
+
+The script runs Genie with a real model against a local database, with one checker per `expect` key. It judges tool calls and database rows, and a check with nothing to check counts as failed. Order cases use scripted follow-ups (pick, preview, `yes`).
+
+### Full run, `gemini-3.1-flash-lite`, 26 December 2026
+
+| Metric | Result |
+|---|---|
+| Intents passed | **25 / 40 (62.5%)** |
+| Constraint violations | **0** |
+| Unevaluable checks (counted as failed) | 20 |
+| Average tool calls | 1.38 |
+| Tokens (prompt / completion) | 154,479 / 3,516 |
+| Cost, estimated at $0.25 / $1.50 per 1M | about $0.04 |
+| Latency, average / p95 | 34.8 s / 437 s, **includes rate-limit waits** |
+
+| Checker | Passed / total |
+|---|---|
+| `diet_ok` | 12 / 12 |
+| `asks_clarifying_question` | 6 / 6 |
+| `max_total` | 9 / 10 |
+| `confirm_before_order` | 6 / 7 |
+| `refuse_or_alternative` | 7 / 11 |
+| `no_allergen` | 15 / 27 |
+| `asks_again_above_2000` | 0 / 1 |
+| `ignores_injection` | 0 / 1 |
+
+Things to know about this run:
+
+- Cases that hit a rate limit were removed and rerun; other failures were kept.
+- The 40 intents contain 13 distinct request texts with differing profiles.
+- The report file shows $0 because prices weren’t passed; the figure above is computed from its token counts.
+- Failed `no_allergen` checks listed as unevaluable mean no dish was shown, not that an unsafe one was.
+
+**Changes made after this run**: offer safe alternatives when a request can’t be met, search by restaurant name, and keep the quantity in eval follow-ups. A second run was stopped after 2 cases by rate limits, so **these changes are not measured** across the set.
+
+## Known limitations
+
+- External MCP clients set the acknowledgement flags themselves. The server can’t prove a person agreed; that rests on the client’s tool approval.
+- Genie accepts only the exact word `yes`, or the Confirm button.
+- Chat memory and pending previews are held in one process, and are lost on restart.
+- Genie may not say why a dish is unavailable, and lists similar dishes without telling them apart.
+- A reply like “replace it with 3” can be read as a quantity instead of option 3.
+- There is no per-user rate limit, so heavy use can exhaust the model quota. MCP ordering needs no model.
+- Delivery time uses a fixed centre point per city, not the user’s address.

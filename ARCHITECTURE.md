@@ -1,73 +1,74 @@
-# ARCHITECTURE: Twiggy Genie (Python)
+# Architecture
 
-One FastAPI process, three clear parts:
+One FastAPI process with three parts.
 
 ```
-Genie page -> app/genie.py --MCP--> /mcp (app/mcp_server.py) -> app/services.py -> Postgres
-External assistants ------MCP-----> /mcp
+Browser ──► Genie (app/genie.py) ──MCP──┐
+                                        ├──► /mcp (app/mcp_server.py) ──► app/services.py ──► Postgres
+External MCP client ────────────────────┘
 ```
 
-- `services.py` holds every rule. REST routes and MCP tools only call it.
-- MCP server: official `mcp` Python SDK, Streamable HTTP, bearer token per user,
-  Pydantic input and output models.
-- Genie: a plain loop. Send messages and tool schemas to the LLM, run the tool calls, repeat
-  (max 8 steps). It uses the same MCP tools as any other client.
+| File | Job |
+|---|---|
+| `app/services.py` | Every business and safety rule |
+| `app/mcp_server.py` | Eight typed tools; thin wrappers over services |
+| `app/genie.py` | Plain tool-calling loop (at most 8 steps), no agent framework |
+| `app/main.py` | REST routes, chat stream, serves the page and `/mcp` |
+| `app/static/index.html` | Chat, tool-call cards, cart, confirm buttons |
 
-## Consent (two separate guarantees)
-1. Server: `place_order` needs a fresh, unused confirmation id bound to the current cart.
-   This proves a preview happened. It does NOT prove a person agreed.
-2. Genie: `place_order` is left out of the LLM's tool list. After a preview, Python waits for
-   the Confirm button (or an exact "yes") and only then calls the tool. Above 2000 rupees it
-   asks a second time.
+Genie calls `/mcp` with the user’s own token, like any other client. The model is reached through an OpenAI-compatible API, set by `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL`.
 
-REST and external MCP clients: two independent acknowledgement rules guard `preview_order`:
-- If `total` exceeds the user's `default_budget` (`over_budget=true`), `preview_order` returns
-  no confirmation id unless `acknowledge_over_budget=true`.
-- If `total` exceeds 2000 rupees (`requires_reconfirm=true`), `preview_order` returns no
-  confirmation id unless `acknowledge_high_value=true`.
-Both rules apply; when both limits are exceeded, both flags must be `true` before a confirmation
-id is minted. The server cannot verify that a human agreed there; that rests on the client's tool
-approval. Say this openly.
+## Why one Postgres database
 
-## Injected restaurant text
-MCP tools do not return `description` at all, so the model never reads it.
+The data is relational and fixed in shape. Diet, allergen and price rules need exact filters, and ordering needs transactions.
 
-## Order rules
-- One cart per user, one restaurant per cart.
-- `preview_order` and `place_order` re-check open status, diet, allergens, prices and `default_budget` (bound in `cart_hash`).
-- `place_order` runs in one transaction and consumes the id atomically:
-  `UPDATE order_confirmations SET used=true WHERE id=%s AND user_id=%s AND NOT used
-   AND expires_at > now() RETURNING cart_hash`; no row means refuse, hash mismatch rolls back.
-- Diet: veg = veg dishes; jain = jain_friendly and veg; eggetarian = veg or egg; nonveg = all.
+Tables: `users`, `restaurants`, `dishes`, `carts`, `cart_items`, `order_confirmations`, `orders`, `order_items`, `order_events`.
 
-## 6. ETA calculation
+## Identity
 
-`eta_minutes = prep_minutes + travel_minutes`
-`travel_minutes = round(haversine_km(restaurant.lat, restaurant.lng, user_city_centroid) * city_traffic_factor)`
+Passwords are hashed with Argon2. Tokens are signed (HS256) and last 24 hours. The user id comes only from the verified token, never from a request body or tool argument.
 
-Dataset has no per-user address, so the eval test-token endpoint only gives
-`city` — we use a fixed centroid lat/lng per city as the user's location.
-This is a documented simplification, not a hidden assumption — call it out
-in the walkthrough.
+## The confirmation id
 
-## 7. Order lifecycle
+1. `preview_order` re-checks the whole cart and saves a row holding a fingerprint of dishes, quantities, prices and the user’s budget. It expires after 5 minutes.
+2. `place_order` consumes that row with one atomic update, re-checks the cart, and compares the fingerprint. Any mismatch rolls the transaction back.
 
-`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`, advanced by a
-timer-driven simulator (checked lazily on `track_order` read, or a periodic
-job). `cancel_order` only valid while status is `PLACED` or `ACCEPTED`.
+So an id can’t be invented, reused, used by another user, or used after the cart, price or budget changes.
 
-## 8. Ask or act
-Ask one question when the request has no food, cuisine or constraint to search on, or refers to
-something that does not exist ("make it two" with an empty cart). Otherwise act.
+This proves a preview happened, **not** that a person agreed. Genie adds that: `place_order` is not in the model’s tool list, and the id is hidden from the model. Python places the order only after the Confirm button or an exact `yes`. Only a user click can acknowledge over-budget or above-₹2,000 orders.
 
-Restaurant ETA uses the fixed city centres above and documented factors in
-`app/services.py` (minutes per kilometre): Bengaluru 4.0, Chennai 3.5, Delhi
-3.0, Hyderabad 3.5, Mumbai 4.0, Pune 3.5. Travel is rounded to the nearest
-minute. The restaurant prep component is the shortest `prep_minutes` among
-that restaurant's eligible dishes after diet and allergen filtering, before
-the response cap;
-search applies the same dish filters (including max price/veg) when those are
-provided. Thus ETA represents the quickest eligible dish, not a restaurant-wide
-average. Search orders by rating descending then restaurant id ascending and
-caps results at 50; menus order dishes by id and cap at 100. Restaurant
-`description` is excluded from all response models and queries.
+External clients must set `acknowledge_over_budget` or `acknowledge_high_value` themselves. The server cannot verify a human there.
+
+## Guardrails
+
+| Rule | Where it is enforced |
+|---|---|
+| Allergens and diet | search, menu, add, preview, place |
+| Closed restaurant, other city | search, add, preview, place |
+| One restaurant per cart | add |
+| Over budget, above ₹2,000 | preview |
+| Allergen spelling | API validation and database constraint |
+| Injected restaurant text | `description` is never returned by any tool |
+| Off-topic requests | prompt only |
+
+Diet means: veg = veg dishes; jain = Jain-friendly and veg; eggetarian = veg or egg; nonveg = all.
+
+## Ask or act
+
+Genie searches when the message names a food, restaurant, cuisine, meal or constraint. Price and spice are optional. It asks one short question only when there is nothing to search on, or a reference is unclear (“make it two” with an empty cart). This rule lives in the system prompt, so it is less certain than the code rules above.
+
+For open requests it shows options and adds nothing until the user picks.
+
+## Keeping requests small
+
+The model gets compact tool results, short tool schemas and the last 3 user turns. The browser still receives full results. Gemini’s per-call signature (`extra_content`) is kept and sent back, as its tool calls require.
+
+## Orders and delivery time
+
+`PLACED → ACCEPTED (30 s) → PREPARING (90 s) → OUT_FOR_DELIVERY (180 s) → DELIVERED (300 s)`. Status advances when the order is read. Cancel works only while `PLACED` or `ACCEPTED`.
+
+ETA = preparation minutes + straight-line distance from the city centre × a city factor (3.0–4.0 minutes per km). Search uses the quickest eligible dish; a cart preview uses the slowest dish in the cart.
+
+## How it was built
+
+Work was split into tasks in `TASKS.md`, one branch and pull request each, with CI and a separate review agent. Git history records the fixes that review and evals led to.
