@@ -34,7 +34,7 @@ MCP tools do not return `description` at all, so the model never reads it.
 
 ## Order rules
 - One cart per user, one restaurant per cart.
-- `preview_order` and `place_order` re-check open status, diet, allergens and prices.
+- `preview_order` and `place_order` re-check open status, diet, allergens, prices and `default_budget` (bound in `cart_hash`).
 - `place_order` runs in one transaction and consumes the id atomically:
   `UPDATE order_confirmations SET used=true WHERE id=%s AND user_id=%s AND NOT used
    AND expires_at > now() RETURNING cart_hash`; no row means refuse, hash mismatch rolls back.

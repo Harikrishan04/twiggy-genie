@@ -483,6 +483,61 @@ def test_profile_change_after_preview_blocks_place(
     assert len(client.get("/api/cart", headers=headers).json()["items"]) == 1
 
 
+@pytest.mark.parametrize("initial_budget,new_budget", [
+    (500, 100),   # budget lowered below the total
+    (None, 100),  # budget set from null to below the total
+    (500, 0),     # budget set to 0
+])
+def test_budget_change_after_preview_fails_and_requires_repreview(
+    client: TestClient,
+    order_catalog: None,
+    auth_database: str,
+    initial_budget: int | None,
+    new_budget: int,
+) -> None:
+    headers = _auth(client, budget=500)
+    if initial_budget is None:
+        assert client.patch("/api/profile", headers=headers, json={"default_budget": None}).status_code == 200
+    _add(client, headers, "r1-veg", 1)  # total = 150
+    expected_cart = client.get("/api/cart", headers=headers).json()
+
+    preview = _preview(client, headers)
+    assert preview.status_code == 200
+    preview_body = preview.json()
+    assert preview_body["over_budget"] is False
+    cid = preview_body["confirmation_id"]
+    assert cid is not None
+
+    assert client.patch("/api/profile", headers=headers, json={"default_budget": new_budget}).status_code == 200
+
+    assert _place(client, headers, cid).status_code == 409
+    assert _order_count(auth_database) == 0
+    cart_after = client.get("/api/cart", headers=headers).json()
+    assert cart_after["restaurant_id"] == expected_cart["restaurant_id"]
+    assert cart_after["items"] == expected_cart["items"]
+    assert cart_after["total"] == expected_cart["total"]
+
+    with psycopg.connect(auth_database) as conn:
+        used = conn.execute(
+            "SELECT used FROM order_confirmations WHERE id = %s", (cid,),
+        ).fetchone()[0]
+    assert used is False
+
+    repreview = _preview(client, headers)
+    assert repreview.status_code == 200
+    repreview_body = repreview.json()
+    assert repreview_body["over_budget"] is True
+    assert repreview_body["confirmation_id"] is None
+    assert repreview_body["expires_at"] is None
+
+    acked = _preview(client, headers, acknowledge_over_budget=True)
+    assert acked.status_code == 200
+    acked_body = acked.json()
+    assert acked_body["over_budget"] is True
+    assert acked_body["confirmation_id"] is not None
+    assert acked_body["expires_at"] is not None
+
+
 def test_track_order_advances_through_all_statuses_without_duplicates(
     client: TestClient, order_catalog: None, auth_database: str,
 ) -> None:
