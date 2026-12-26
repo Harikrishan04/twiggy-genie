@@ -4,11 +4,964 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Twiggy Genie</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --text: #1c2430;
+      --muted: #5d6a7a;
+      --border: #d9e0e8;
+      --accent: #d94f2b;
+      --accent-dark: #b63d1e;
+      --warn-bg: #fff5e6;
+      --warn-border: #f0b45a;
+      --warn-text: #7a4b00;
+      --err-bg: #fdeeee;
+      --err-border: #e58f8f;
+      --err-text: #8b1e1e;
+      --ok-bg: #edf8f1;
+      --ok-border: #8ec9a3;
+      --ok-text: #1d5d36;
+      --tool-bg: #f1f4f8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 20px;
+      color: var(--accent);
+    }
+    .profile-bar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--muted);
+      flex-wrap: wrap;
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font: inherit;
+      font-size: 14px;
+      background: var(--card);
+      color: var(--text);
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-dark);
+    }
+    button.warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-text);
+      font-weight: 600;
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .hidden { display: none !important; }
+
+    #auth-section {
+      max-width: 440px;
+      margin: 40px auto;
+      padding: 24px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .auth-tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .auth-tabs button {
+      flex: 1;
+    }
+    .auth-tabs button.active {
+      background: var(--text);
+      border-color: var(--text);
+      color: #fff;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 12px;
+      font-size: 14px;
+    }
+    input, select, textarea {
+      font: inherit;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #fff;
+      color: var(--text);
+    }
+    .allergen-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      font-size: 13px;
+    }
+    .allergen-grid label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .error-banner {
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err-text);
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+      margin-bottom: 12px;
+    }
+    .warn-banner {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-text);
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+      margin: 8px 0;
+    }
+    .ok-banner {
+      background: var(--ok-bg);
+      border: 1px solid var(--ok-border);
+      color: var(--ok-text);
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+      margin: 8px 0;
+    }
+
+    #app-section {
+      max-width: 1120px;
+      margin: 20px auto;
+      padding: 0 16px;
+      display: grid;
+      grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
+      gap: 16px;
+    }
+    @media (max-width: 820px) {
+      #app-section { grid-template-columns: 1fr; }
+    }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      min-height: 520px;
+    }
+    .panel-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    #chat-log {
+      flex: 1;
+      padding: 14px 16px;
+      overflow-y: auto;
+      max-height: 62vh;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .msg {
+      padding: 9px 12px;
+      border-radius: 8px;
+      max-width: 88%;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+      font-size: 14px;
+    }
+    .msg.user {
+      align-self: flex-end;
+      background: var(--accent);
+      color: #fff;
+    }
+    .msg.assistant {
+      align-self: flex-start;
+      background: #eef1f5;
+      color: var(--text);
+    }
+    .tool-card {
+      align-self: stretch;
+      background: var(--tool-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+    .tool-card summary {
+      cursor: pointer;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .tool-card pre {
+      margin: 6px 0 0;
+      padding: 6px;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 11px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+    .badge.ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok-text);
+    }
+    .badge.err {
+      background: var(--err-bg);
+      border-color: var(--err-border);
+      color: var(--err-text);
+    }
+    .badge.warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-text);
+    }
+    .preview-card {
+      border: 1px solid var(--warn-border);
+      background: #fffdf8;
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 14px;
+    }
+    .preview-card h3 {
+      margin: 0 0 8px;
+      font-size: 15px;
+    }
+    .preview-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+    #chat-form {
+      display: flex;
+      gap: 8px;
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+    }
+    #chat-input {
+      flex: 1;
+      resize: none;
+      min-height: 40px;
+      max-height: 120px;
+    }
+    #cart-body {
+      padding: 14px 16px;
+      font-size: 14px;
+      flex: 1;
+    }
+    .cart-item {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .cart-total {
+      display: flex;
+      justify-content: space-between;
+      font-weight: 700;
+      font-size: 15px;
+      margin-top: 10px;
+    }
+    .muted { color: var(--muted); font-size: 13px; }
+  </style>
 </head>
 <body>
-  <main>
+  <header>
     <h1>Twiggy Genie</h1>
-    <p>Ordering is coming soon.</p>
+    <div id="profile-bar" class="profile-bar hidden">
+      <span id="profile-summary"></span>
+      <button id="logout-btn" type="button">Log out</button>
+    </div>
+  </header>
+
+  <section id="auth-section">
+    <div class="auth-tabs">
+      <button id="tab-login" type="button" class="active">Log in</button>
+      <button id="tab-signup" type="button">Sign up</button>
+    </div>
+    <div id="auth-error" class="error-banner hidden"></div>
+
+    <form id="login-form">
+      <div class="field">
+        <label for="login-email">Email</label>
+        <input id="login-email" type="email" required autocomplete="email">
+      </div>
+      <div class="field">
+        <label for="login-password">Password</label>
+        <input id="login-password" type="password" required autocomplete="current-password">
+      </div>
+      <button class="primary" type="submit">Log in</button>
+    </form>
+
+    <form id="signup-form" class="hidden">
+      <div class="field">
+        <label for="signup-email">Email</label>
+        <input id="signup-email" type="email" required autocomplete="email">
+      </div>
+      <div class="field">
+        <label for="signup-password">Password (min 8 chars)</label>
+        <input id="signup-password" type="password" minlength="8" required autocomplete="new-password">
+      </div>
+      <div class="field">
+        <label for="signup-city">City</label>
+        <select id="signup-city" required>
+          <option value="Bengaluru">Bengaluru</option>
+          <option value="Chennai">Chennai</option>
+          <option value="Delhi">Delhi</option>
+          <option value="Hyderabad">Hyderabad</option>
+          <option value="Mumbai" selected>Mumbai</option>
+          <option value="Pune">Pune</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="signup-diet">Diet</label>
+        <select id="signup-diet" required>
+          <option value="nonveg">Non-veg</option>
+          <option value="veg">Veg</option>
+          <option value="jain">Jain</option>
+          <option value="eggetarian">Eggetarian</option>
+        </select>
+      </div>
+      <div class="field">
+        <span>Allergens</span>
+        <div class="allergen-grid">
+          <label><input type="checkbox" name="allergen" value="dairy"> dairy</label>
+          <label><input type="checkbox" name="allergen" value="egg"> egg</label>
+          <label><input type="checkbox" name="allergen" value="gluten"> gluten</label>
+          <label><input type="checkbox" name="allergen" value="peanut"> peanut</label>
+          <label><input type="checkbox" name="allergen" value="shellfish"> shellfish</label>
+          <label><input type="checkbox" name="allergen" value="soy"> soy</label>
+          <label><input type="checkbox" name="allergen" value="tree_nut"> tree_nut</label>
+        </div>
+      </div>
+      <div class="field">
+        <label for="signup-budget">Default budget (₹, optional)</label>
+        <input id="signup-budget" type="number" min="0" step="1" placeholder="e.g. 500">
+      </div>
+      <div class="field">
+        <label for="signup-address">Address (optional)</label>
+        <input id="signup-address" type="text" maxlength="2000">
+      </div>
+      <button class="primary" type="submit">Create account</button>
+    </form>
+  </section>
+
+  <main id="app-section" class="hidden">
+    <section class="panel" aria-label="Chat">
+      <div class="panel-header">
+        <span>Chat</span>
+        <span id="stream-status" class="muted"></span>
+      </div>
+      <div id="chat-log"></div>
+      <form id="chat-form">
+        <textarea id="chat-input" rows="1" placeholder="Ask for food, manage your cart, or say preview my order..."></textarea>
+        <button id="send-btn" class="primary" type="submit">Send</button>
+      </form>
+    </section>
+
+    <aside class="panel" aria-label="Live cart">
+      <div class="panel-header">
+        <span>Live Cart</span>
+        <button id="refresh-cart-btn" type="button">Refresh</button>
+      </div>
+      <div id="cart-body">
+        <p class="muted">Your cart is empty.</p>
+      </div>
+    </aside>
   </main>
+
+  <script>
+    const TOKEN_KEY = "twiggy_genie_token";
+    let token = localStorage.getItem(TOKEN_KEY) || "";
+    let chatHistory = [];
+    let toolCardsById = new Map();
+    let streaming = false;
+
+    const authSection = document.getElementById("auth-section");
+    const appSection = document.getElementById("app-section");
+    const profileBar = document.getElementById("profile-bar");
+    const profileSummary = document.getElementById("profile-summary");
+    const authError = document.getElementById("auth-error");
+    const tabLogin = document.getElementById("tab-login");
+    const tabSignup = document.getElementById("tab-signup");
+    const loginForm = document.getElementById("login-form");
+    const signupForm = document.getElementById("signup-form");
+    const logoutBtn = document.getElementById("logout-btn");
+    const chatLog = document.getElementById("chat-log");
+    const chatForm = document.getElementById("chat-form");
+    const chatInput = document.getElementById("chat-input");
+    const sendBtn = document.getElementById("send-btn");
+    const streamStatus = document.getElementById("stream-status");
+    const cartBody = document.getElementById("cart-body");
+    const refreshCartBtn = document.getElementById("refresh-cart-btn");
+
+    function showAuthError(message) {
+      if (!message) {
+        authError.classList.add("hidden");
+        authError.textContent = "";
+        return;
+      }
+      authError.textContent = message;
+      authError.classList.remove("hidden");
+    }
+
+    function setAuthTab(mode) {
+      showAuthError("");
+      const isLogin = mode === "login";
+      tabLogin.classList.toggle("active", isLogin);
+      tabSignup.classList.toggle("active", !isLogin);
+      loginForm.classList.toggle("hidden", !isLogin);
+      signupForm.classList.toggle("hidden", isLogin);
+    }
+
+    tabLogin.addEventListener("click", () => setAuthTab("login"));
+    tabSignup.addEventListener("click", () => setAuthTab("signup"));
+
+    function authHeaders(extra = {}) {
+      return Object.assign({ "Authorization": `Bearer ${token}` }, extra);
+    }
+
+    function clearSession(message = "") {
+      token = "";
+      localStorage.removeItem(TOKEN_KEY);
+      chatHistory = [];
+      toolCardsById = new Map();
+      chatLog.textContent = "";
+      profileBar.classList.add("hidden");
+      appSection.classList.add("hidden");
+      authSection.classList.remove("hidden");
+      showAuthError(message);
+    }
+
+    function scrollChat() {
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+
+    function addMessage(role, text) {
+      const div = document.createElement("div");
+      div.className = `msg ${role}`;
+      div.textContent = text;
+      chatLog.appendChild(div);
+      scrollChat();
+    }
+
+    function addBanner(kind, text) {
+      const div = document.createElement("div");
+      div.className = `${kind}-banner`;
+      div.textContent = text;
+      chatLog.appendChild(div);
+      scrollChat();
+    }
+
+    function addToolCallCard(event) {
+      const details = document.createElement("details");
+      details.className = "tool-card";
+      const summary = document.createElement("summary");
+      const title = document.createElement("span");
+      title.textContent = `Tool: ${event.name}`;
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = "running";
+      summary.appendChild(title);
+      summary.appendChild(badge);
+      details.appendChild(summary);
+
+      const argsLabel = document.createElement("div");
+      argsLabel.className = "muted";
+      argsLabel.textContent = "Arguments";
+      const argsPre = document.createElement("pre");
+      argsPre.textContent = JSON.stringify(event.arguments || {}, null, 2);
+      details.appendChild(argsLabel);
+      details.appendChild(argsPre);
+
+      chatLog.appendChild(details);
+      toolCardsById.set(event.id, { details, badge });
+      scrollChat();
+    }
+
+    function updateToolCallCard(event) {
+      let entry = toolCardsById.get(event.id);
+      if (!entry) {
+        addToolCallCard({ id: event.id, name: event.name, arguments: {} });
+        entry = toolCardsById.get(event.id);
+      }
+      entry.badge.textContent = event.is_error ? "error" : "ok";
+      entry.badge.className = `badge ${event.is_error ? "err" : "ok"}`;
+      const resLabel = document.createElement("div");
+      resLabel.className = "muted";
+      resLabel.textContent = "Result";
+      const resPre = document.createElement("pre");
+      resPre.textContent = JSON.stringify(event.result, null, 2);
+      entry.details.appendChild(resLabel);
+      entry.details.appendChild(resPre);
+      scrollChat();
+    }
+
+    function renderCart(cart) {
+      cartBody.textContent = "";
+      if (!cart || !cart.items || cart.items.length === 0) {
+        const p = document.createElement("p");
+        p.className = "muted";
+        p.textContent = "Your cart is empty.";
+        cartBody.appendChild(p);
+        return;
+      }
+      const rest = document.createElement("div");
+      rest.className = "muted";
+      rest.textContent = `Restaurant: ${cart.restaurant_id}`;
+      cartBody.appendChild(rest);
+
+      for (const item of cart.items) {
+        const row = document.createElement("div");
+        row.className = "cart-item";
+        const left = document.createElement("span");
+        left.textContent = `${item.name} × ${item.quantity}`;
+        const right = document.createElement("span");
+        right.textContent = `₹${item.line_total}`;
+        row.appendChild(left);
+        row.appendChild(right);
+        cartBody.appendChild(row);
+      }
+
+      const totalRow = document.createElement("div");
+      totalRow.className = "cart-total";
+      const totalLabel = document.createElement("span");
+      totalLabel.textContent = "Total";
+      const totalVal = document.createElement("span");
+      totalVal.textContent = `₹${cart.total}`;
+      totalRow.appendChild(totalLabel);
+      totalRow.appendChild(totalVal);
+      cartBody.appendChild(totalRow);
+
+      if (cart.over_budget) {
+        const warn = document.createElement("div");
+        warn.className = "warn-banner";
+        warn.textContent = "Exceeds your default budget.";
+        cartBody.appendChild(warn);
+      }
+      if (cart.above_2000) {
+        const warn = document.createElement("div");
+        warn.className = "warn-banner";
+        warn.textContent = "Above ₹2,000 — requires a second confirmation.";
+        cartBody.appendChild(warn);
+      }
+    }
+
+    function renderPreviewCard(initialPreview) {
+      const card = document.createElement("div");
+      card.className = "preview-card";
+      let preview = initialPreview;
+      let ackedOverBudget = false;
+      let ackedHighValue = false;
+      let busy = false;
+
+      function paint(errorText = "") {
+        card.textContent = "";
+        const heading = document.createElement("h3");
+        heading.textContent = `Order preview — ${preview.restaurant_id}`;
+        card.appendChild(heading);
+
+        for (const item of preview.items || []) {
+          const row = document.createElement("div");
+          row.className = "cart-item";
+          const left = document.createElement("span");
+          left.textContent = `${item.name} × ${item.quantity}`;
+          const right = document.createElement("span");
+          right.textContent = `₹${item.line_total}`;
+          row.appendChild(left);
+          row.appendChild(right);
+          card.appendChild(row);
+        }
+
+        const totalLine = document.createElement("div");
+        totalLine.className = "cart-total";
+        const tLabel = document.createElement("span");
+        tLabel.textContent = `Total (ETA ~${preview.eta_minutes} min)`;
+        const tVal = document.createElement("span");
+        tVal.textContent = `₹${preview.total}`;
+        totalLine.appendChild(tLabel);
+        totalLine.appendChild(tVal);
+        card.appendChild(totalLine);
+
+        if (preview.over_budget) {
+          const w = document.createElement("div");
+          w.className = "warn-banner";
+          w.textContent = ackedOverBudget
+            ? "Over-budget warning acknowledged."
+            : "This order exceeds your default budget. Click below to acknowledge.";
+          card.appendChild(w);
+        }
+        if (preview.requires_reconfirm) {
+          const w = document.createElement("div");
+          w.className = "warn-banner";
+          w.textContent = ackedHighValue
+            ? "High-value (> ₹2,000) warning acknowledged. Please confirm once more to place the order."
+            : "This order is above ₹2,000. Click below to acknowledge before confirming.";
+          card.appendChild(w);
+        }
+        if (errorText) {
+          const e = document.createElement("div");
+          e.className = "error-banner";
+          e.textContent = errorText;
+          card.appendChild(e);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "preview-actions";
+
+        if (preview.over_budget && !ackedOverBudget) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "warn";
+          btn.disabled = busy;
+          btn.textContent = "Acknowledge over budget";
+          btn.addEventListener("click", () => requestPreviewAck(true, ackedHighValue));
+          actions.appendChild(btn);
+        }
+
+        if (preview.requires_reconfirm && !ackedHighValue) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "warn";
+          btn.disabled = busy;
+          btn.textContent = "Acknowledge high value (> ₹2,000)";
+          btn.addEventListener("click", () => requestPreviewAck(ackedOverBudget, true));
+          actions.appendChild(btn);
+        }
+
+        if (preview.confirmation_id) {
+          const confirmBtn = document.createElement("button");
+          confirmBtn.type = "button";
+          confirmBtn.className = "primary";
+          confirmBtn.disabled = busy;
+          confirmBtn.textContent = preview.requires_reconfirm
+            ? "Confirm order (> ₹2,000) — final confirmation"
+            : "Confirm order";
+          confirmBtn.addEventListener("click", confirmOrder);
+          actions.appendChild(confirmBtn);
+        }
+
+        const dismissBtn = document.createElement("button");
+        dismissBtn.type = "button";
+        dismissBtn.disabled = busy;
+        dismissBtn.textContent = "Dismiss";
+        dismissBtn.addEventListener("click", () => card.remove());
+        actions.appendChild(dismissBtn);
+
+        card.appendChild(actions);
+        scrollChat();
+      }
+
+      async function requestPreviewAck(nextOverBudget, nextHighValue) {
+        busy = true;
+        paint();
+        try {
+          const resp = await fetch("/api/chat/preview", {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              acknowledge_over_budget: nextOverBudget,
+              acknowledge_high_value: nextHighValue,
+            }),
+          });
+          if (resp.status === 401) {
+            clearSession("Session expired. Please log in again.");
+            return;
+          }
+          const data = await resp.json();
+          if (!resp.ok) {
+            busy = false;
+            paint(data.detail || "Could not update preview");
+            return;
+          }
+          ackedOverBudget = nextOverBudget;
+          ackedHighValue = nextHighValue;
+          preview = data;
+          busy = false;
+          paint();
+        } catch (err) {
+          busy = false;
+          paint("Network error while updating preview.");
+        }
+      }
+
+      async function confirmOrder() {
+        busy = true;
+        paint();
+        try {
+          const resp = await fetch("/api/chat/confirm", {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ confirmation_id: preview.confirmation_id }),
+          });
+          if (resp.status === 401) {
+            clearSession("Session expired. Please log in again.");
+            return;
+          }
+          const data = await resp.json();
+          if (!resp.ok) {
+            busy = false;
+            paint(data.detail || "Could not place order");
+            return;
+          }
+          card.remove();
+          addBanner(
+            "ok",
+            `Order placed! ID: ${data.id} | Status: ${data.status} | Total: ₹${data.total}`
+          );
+          await refreshCart();
+        } catch (err) {
+          busy = false;
+          paint("Network error while placing order.");
+        }
+      }
+
+      chatLog.appendChild(card);
+      paint();
+    }
+
+    async function refreshProfile() {
+      const resp = await fetch("/api/profile", { headers: authHeaders() });
+      if (resp.status === 401) {
+        clearSession("Session expired. Please log in again.");
+        return false;
+      }
+      if (!resp.ok) return false;
+      const p = await resp.json();
+      const allergens = p.allergens && p.allergens.length ? p.allergens.join(", ") : "none";
+      const budget = p.default_budget !== null && p.default_budget !== undefined ? `₹${p.default_budget}` : "none";
+      profileSummary.textContent = `${p.city} • ${p.diet} • allergens: ${allergens} • budget: ${budget}`;
+      return true;
+    }
+
+    async function refreshCart() {
+      const resp = await fetch("/api/cart", { headers: authHeaders() });
+      if (resp.status === 401) {
+        clearSession("Session expired. Please log in again.");
+        return;
+      }
+      if (!resp.ok) return;
+      renderCart(await resp.json());
+    }
+
+    async function enterApp() {
+      const ok = await refreshProfile();
+      if (!ok) return;
+      authSection.classList.add("hidden");
+      appSection.classList.remove("hidden");
+      profileBar.classList.remove("hidden");
+      showAuthError("");
+      await refreshCart();
+      if (chatLog.children.length === 0) {
+        addMessage("assistant", "Hi! Tell me what you'd like to eat, or ask to search restaurants.");
+      }
+    }
+
+    loginForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showAuthError("");
+      try {
+        const resp = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: document.getElementById("login-email").value.trim(),
+            password: document.getElementById("login-password").value,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showAuthError(data.detail || "Login failed");
+          return;
+        }
+        token = data.token;
+        localStorage.setItem(TOKEN_KEY, token);
+        await enterApp();
+      } catch (err) {
+        showAuthError("Network error while logging in.");
+      }
+    });
+
+    signupForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showAuthError("");
+      const budgetRaw = document.getElementById("signup-budget").value.trim();
+      const allergens = Array.from(
+        signupForm.querySelectorAll('input[name="allergen"]:checked')
+      ).map((el) => el.value);
+      const payload = {
+        email: document.getElementById("signup-email").value.trim(),
+        password: document.getElementById("signup-password").value,
+        city: document.getElementById("signup-city").value,
+        diet: document.getElementById("signup-diet").value,
+        allergens,
+        default_budget: budgetRaw === "" ? null : Number(budgetRaw),
+        address: document.getElementById("signup-address").value.trim(),
+      };
+      try {
+        const resp = await fetch("/api/signup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showAuthError(
+            typeof data.detail === "string" ? data.detail : "Signup failed. Check your inputs."
+          );
+          return;
+        }
+        token = data.token;
+        localStorage.setItem(TOKEN_KEY, token);
+        await enterApp();
+      } catch (err) {
+        showAuthError("Network error while signing up.");
+      }
+    });
+
+    logoutBtn.addEventListener("click", () => clearSession(""));
+    refreshCartBtn.addEventListener("click", refreshCart);
+
+    function handleStreamEvent(event) {
+      if (event.type === "tool_call") {
+        addToolCallCard(event);
+      } else if (event.type === "tool_result") {
+        updateToolCallCard(event);
+      } else if (event.type === "cart") {
+        renderCart(event.cart);
+      } else if (event.type === "preview") {
+        renderPreviewCard(event.preview);
+      } else if (event.type === "assistant") {
+        if (event.text) {
+          addMessage("assistant", event.text);
+          chatHistory.push({ role: "assistant", content: event.text });
+        }
+      } else if (event.type === "error") {
+        addBanner("error", event.detail || "Something went wrong.");
+      }
+    }
+
+    async function sendChat(text) {
+      if (!text || streaming) return;
+      streaming = true;
+      sendBtn.disabled = true;
+      streamStatus.textContent = "Thinking...";
+      addMessage("user", text);
+      chatHistory.push({ role: "user", content: text });
+      try {
+        const resp = await fetch("/api/chat", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ messages: chatHistory.slice(-40) }),
+        });
+        if (resp.status === 401) {
+          clearSession("Session expired. Please log in again.");
+          return;
+        }
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => ({}));
+          addBanner("error", data.detail || "Chat request failed.");
+          return;
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+          for (const frame of frames) {
+            for (const line of frame.split("\n")) {
+              if (!line.startsWith("data: ")) continue;
+              try {
+                handleStreamEvent(JSON.parse(line.slice(6)));
+              } catch (err) {
+                addBanner("error", "Received malformed stream event.");
+              }
+            }
+          }
+        }
+        await refreshCart();
+      } catch (err) {
+        addBanner("error", "Network error while streaming chat.");
+      } finally {
+        streaming = false;
+        sendBtn.disabled = false;
+        streamStatus.textContent = "";
+      }
+    }
+
+    chatForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = chatInput.value.trim();
+      if (!text) return;
+      chatInput.value = "";
+      await sendChat(text);
+    });
+
+    chatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        chatForm.requestSubmit();
+      }
+    });
+
+    if (token) {
+      enterApp();
+    }
+  </script>
 </body>
 </html>

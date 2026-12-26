@@ -1,5 +1,6 @@
 """FastAPI entry point. Business rules live in services."""
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -7,11 +8,11 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.routing import Route
 
-from app import services
+from app import genie, services
 from app.mcp_server import MCPMount, build_mcp_app
 
 mcp_mount = MCPMount()
@@ -41,15 +42,32 @@ async def service_error(request: Request, exc: services.ServiceError) -> JSONRes
     return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=headers)
 
 
-def current_user(
+def current_auth(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-) -> UUID:
+) -> tuple[UUID, str]:
     if credentials is None:
         raise services.ServiceError(401, "Bearer token required")
-    return services.authenticate(credentials.credentials)
+    user_id = services.authenticate(credentials.credentials)
+    return user_id, credentials.credentials
+
+
+def current_user(auth: Annotated[tuple[UUID, str], Depends(current_auth)]) -> UUID:
+    return auth[0]
+
+
+def current_token(auth: Annotated[tuple[UUID, str], Depends(current_auth)]) -> str:
+    return auth[1]
 
 
 UserId = Annotated[UUID, Depends(current_user)]
+UserToken = Annotated[str, Depends(current_token)]
+
+
+def _mcp_url(request: Request) -> str:
+    configured = os.environ.get("MCP_URL", "").strip()
+    if configured:
+        return configured
+    return str(request.url.replace(path="/mcp", query="", fragment=""))
 
 
 @app.get("/", response_class=FileResponse)
@@ -125,3 +143,53 @@ def track_order(order_id: UUID, user_id: UserId) -> services.Order:
 @app.post("/api/orders/{order_id}/cancel", response_model=services.Order)
 def cancel_order(order_id: UUID, user_id: UserId) -> services.Order:
     return services.cancel_order(user_id, order_id)
+
+
+@app.post("/api/chat")
+async def chat(
+    data: genie.ChatInput,
+    request: Request,
+    token: UserToken,
+) -> StreamingResponse:
+    mcp_url = _mcp_url(request)
+
+    async def event_stream() -> AsyncIterator[str]:
+        async for event in genie.run_genie_turn(
+            mcp_url=mcp_url,
+            user_token=token,
+            messages=data.messages,
+        ):
+            yield genie.format_sse(event)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/chat/preview")
+async def chat_preview(
+    data: genie.ChatPreviewInput,
+    request: Request,
+    token: UserToken,
+) -> dict:
+    return await genie.preview_order_via_mcp(
+        mcp_url=_mcp_url(request),
+        user_token=token,
+        acknowledge_over_budget=data.acknowledge_over_budget,
+        acknowledge_high_value=data.acknowledge_high_value,
+    )
+
+
+@app.post("/api/chat/confirm", status_code=201)
+async def chat_confirm(
+    data: genie.ChatConfirmInput,
+    request: Request,
+    token: UserToken,
+) -> dict:
+    return await genie.place_order_via_mcp(
+        mcp_url=_mcp_url(request),
+        user_token=token,
+        confirmation_id=data.confirmation_id,
+    )
