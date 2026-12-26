@@ -1814,7 +1814,7 @@ async def run_genie_turn(
                     model=active_model,
                     messages=llm_messages,
                     tools=allowed_tools,
-                    stream=True,
+                    stream=False,
                 )
                 response = None
                 tool_use_retried = False
