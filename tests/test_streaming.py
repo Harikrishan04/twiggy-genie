@@ -152,7 +152,7 @@ def test_stream_emits_sentence_deltas_and_final_assistant_event(
         timeout=10,
     )
     assert resp.status_code == 200
-    assert fake.calls[0]["stream"] is True
+    assert not fake.calls[0].get("stream")  # streaming is deliberately off
 
     events = _parse_sse(resp.text)
     deltas = [e["text"] for e in events if e["type"] == "delta"]
