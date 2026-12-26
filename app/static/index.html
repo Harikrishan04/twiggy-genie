@@ -1373,6 +1373,9 @@
         renderCart(event.cart);
       } else if (event.type === "preview") {
         renderPreviewCard(event.preview);
+      } else if (event.type === "order") {
+        chatLog.querySelectorAll(".preview-card").forEach((el) => el.remove());
+        renderOrderCard(event.order, event.eta_minutes);
       } else if (event.type === "assistant") {
         if (event.text) {
           addMessage("assistant", event.text);
