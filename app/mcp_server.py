@@ -132,6 +132,10 @@ def build_mcp_server() -> MCPServer:
             int | None,
             Field(ge=0, le=5, description="Minimum dish spice level (0 to 5)."),
         ] = None,
+        max_spice: Annotated[
+            int | None,
+            Field(ge=0, le=5, description="Maximum dish spice level (0 to 5)."),
+        ] = None,
         min_rating: Annotated[
             float | None,
             Field(ge=0, le=5, description="Minimum restaurant rating (0 to 5)."),
@@ -152,6 +156,7 @@ def build_mcp_server() -> MCPServer:
             veg=veg,
             max_price=max_price,
             min_spice=min_spice,
+            max_spice=max_spice,
             min_rating=min_rating,
             max_eta=max_eta,
             limit=limit,
@@ -179,6 +184,10 @@ def build_mcp_server() -> MCPServer:
             int | None,
             Field(ge=0, le=5, description="Minimum dish spice level (0 to 5)."),
         ] = None,
+        max_spice: Annotated[
+            int | None,
+            Field(ge=0, le=5, description="Maximum dish spice level (0 to 5)."),
+        ] = None,
     ) -> services.RestaurantResult:
         user_id = _current_user_id()
         return _run_service(
@@ -187,6 +196,7 @@ def build_mcp_server() -> MCPServer:
             restaurant_id,
             max_price=max_price,
             min_spice=min_spice,
+            max_spice=max_spice,
         )
 
     @server.tool(
