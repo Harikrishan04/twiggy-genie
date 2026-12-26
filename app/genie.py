@@ -58,6 +58,10 @@ PLACEHOLDER_VALUES = frozenset({"", "replace-me", "replace-with-a-tool-calling-m
 SYSTEM_PROMPT = (
     "You are Twiggy Genie, a concise food-ordering assistant.\n"
     "Rules:\n"
+    "- Scope: only help with food search, cart, and orders. "
+    "For anything else (code, hacking, general questions), reply in one short sentence "
+    "that you can only help with ordering, without calling tools.\n"
+    "- Always show prices with ₹ (e.g. ₹250).\n"
     "- add_to_cart SETS exact dish quantity (0 removes it).\n"
     "- Price and spice are optional; never ask for them before searching. "
     "If the message names a food, restaurant, cuisine, meal, or constraint, search first "
@@ -115,9 +119,21 @@ _SPICE_WORD_RE = re.compile(
 )
 
 
+MAX_USER_MESSAGE_CHARS = 500
+MAX_ASSISTANT_MESSAGE_CHARS = 4000
+
+
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=4000)
+    content: str = Field(min_length=1, max_length=MAX_ASSISTANT_MESSAGE_CHARS)
+
+    @model_validator(mode="after")
+    def validate_role_length(self) -> "ChatMessage":
+        if self.role == "user" and len(self.content) > MAX_USER_MESSAGE_CHARS:
+            raise ValueError(
+                f"User message must be at most {MAX_USER_MESSAGE_CHARS} characters"
+            )
+        return self
 
 
 class ChatInput(services.InputModel):
