@@ -127,3 +127,9 @@ Things to know about this run:
 ## Bonus: Voice
 
 Speak your order with the mic button (needs a browser with speech recognition, such as Chrome or Edge). The text is only placed in the input box; you press Send. "Read replies aloud" is optional.
+
+## Good-to-have
+
+- G1: tool-call trace is shown; reply text is not streamed.
+- G2: "my usual" suggests your most frequent past order and asks before adding it.
+- G3: order status updates appear in the chat.
