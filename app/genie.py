@@ -1120,6 +1120,180 @@ def _trim_conversation_for_llm(
     return trimmed
 
 
+PENDING_PREVIEW_NOT_PLACED_REPLY = (
+    "Your order is NOT placed yet. Type yes or click Confirm."
+)
+NO_PENDING_PREVIEW_NOT_PLACED_REPLY = (
+    "Your order is NOT placed yet. Preview your order first, then type yes or click Confirm."
+)
+
+_AFFIRMATIVE_STRIP_CHARS = " \t\r\n.,!?;:'\"()-–—👍👌✅🙏✔✓🤝"
+_AFFIRMATIVE_EMOJI_CHARS = frozenset("👍👌✅🙏✔✓🤝")
+_AFFIRMATIVE_UNIT = (
+    r"(?:yes|yeah|yep|yup|ya|yay|aye|y"
+    r"|haa+n?|han|ha|haan\s*ji|ha\s*ji|han\s*ji|ji\s+haa+n?|ji\s+ha|ji"
+    r"|theek(?:\s+hai)?|thik(?:\s+hai)?|acch?a|achh?a|sahi\s+hai|chalega|chalo"
+    r"|kar\s*do|kardo|kar\s*de|karde|bhej\s*do|order\s+kar\s*do|confirm\s+kar\s*do"
+    r"|ok(?:ay|ey|ie)?|kk|k"
+    r"|sure|for\s+sure|of\s+course|definitely|absolutely"
+    r"|confirm(?:ed)?(?:\s+(?:it|order|the\s+order|my\s+order))?"
+    r"|proceed|go\s+ahead|go\s+for\s+it|do\s+it"
+    r"|place\s+(?:it|order|the\s+order|my\s+order)"
+    r"|order\s+(?:it|now)|send\s+it|book\s+it|lock\s+it"
+    r"|finali[sz]e(?:\s+it)?|approve(?:d)?|agreed"
+    r"|sounds\s+good|looks\s+(?:good|great)|all\s+good|good\s+to\s+go"
+    r"|alright|all\s+right|fine|great|done"
+    r"|let'?s\s+(?:do\s+it|go)|please(?:\s+(?:do|confirm|proceed|place\s+it))?)"
+)
+_AFFIRMATIVE_RE = re.compile(
+    rf"^{_AFFIRMATIVE_UNIT}(?:[\s,]+{_AFFIRMATIVE_UNIT}){{0,2}}$",
+    re.IGNORECASE,
+)
+
+_ORDER_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:(?:your|the|my|this)\s+)?order"
+        r"(?:\s+(?:#[A-Za-z0-9-]+|id\s+[A-Za-z0-9-]+))?\s+"
+        r"(?:is|'s|has\s+been|was|been)\s+"
+        r"(?:(?:now|already|successfully|officially|all)\s+)*"
+        r"(?:confirmed|placed|submitted|booked|completed?|sent(?:\s+to\s+the\s+restaurant)?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\border(?:\s+(?:#[A-Za-z0-9-]+|id\s+[A-Za-z0-9-]+))?\s+"
+        r"(?:(?:now|already|successfully|officially)\s+)*"
+        r"(?:confirmed|placed|submitted|booked|ho\s+gaya|confirm\s+ho\s+gaya|place\s+ho\s+gaya|book\s+ho\s+gaya)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i|we)(?:'ve|'re|\s+have|\s+just|\s+already|\s+successfully)*\s+"
+        r"(?:confirmed|placed|submitted|booked|sent|finali[sz]ed)\s+"
+        r"(?:(?:your|the|this)\s+)?order\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:confirmed|placed|submitted|booked)\s+(?:your|the|this)\s+order\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:it|that)(?:'s|\s+is|\s+has\s+been|\s+was)\s+"
+        r"(?:(?:now|already|successfully|officially|all)\s+)*"
+        r"(?:confirmed|placed|submitted|booked)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i|we)(?:'ve|\s+have|\s+just|\s+already|\s+successfully)?\s+"
+        r"(?:confirmed|placed|submitted|booked)\s+it\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:order\s+)?(?:confirm|place|book)\s+kar\s+diya\b"
+        r"|\baapka\s+order\s+(?:confirm|place|book)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:thanks|thank\s+you)\s+for\s+(?:your|the)\s+order\b"
+        r"|\border\s+confirmation\b"
+        r"|\bconfirmation\s+(?:number|id|code)\b"
+        r"|\byour\s+order\s+(?:is\s+all\s+set|will\s+arrive\s+in)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^\s*(?:confirmed|placed)\s*(?:[!.,—–-]|$)", re.IGNORECASE),
+    re.compile(
+        r"\b(?:done|all\s+set|got\s+it|great|awesome|perfect|haan|ok|okay|sure)\s*[!.,]\s*"
+        r"(?:(?:your\s+)?order\s+(?:is|has\s+been|was)?\s*)?"
+        r"(?:confirmed|placed|booked|submitted)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_NEGATED_PREFIX_RE = re.compile(
+    r"(?:\b(?:no|not|never|without|zero|neither|nor|haven't|hasn't|hadn't|didn't|"
+    r"can't|cannot|won't|wouldn't|don't|doesn't|isn't|aren't|wasn't|weren't)"
+    r"|n't)"
+    r"\s+(?:(?:any|an?|your|the|this|that|yet|ever|been|being|even|actually|really)\s+){0,2}$",
+    re.IGNORECASE,
+)
+
+
+def is_non_exact_affirmative(text: str) -> bool:
+    """Return True when text is an affirmative reply other than exact lowercase 'yes'."""
+    if text == "yes":
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    cleaned = stripped.strip(_AFFIRMATIVE_STRIP_CHARS)
+    if not cleaned:
+        return all(ch in _AFFIRMATIVE_EMOJI_CHARS or ch.isspace() for ch in stripped)
+    normalized = " ".join(cleaned.lower().split())
+    return bool(_AFFIRMATIVE_RE.fullmatch(normalized))
+
+
+def format_preview_reply(preview: dict[str, Any]) -> str:
+    """Build the user-facing preview reply directly from verified preview data."""
+    items = preview.get("items") or []
+    item_parts: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        qty = item.get("quantity", 1)
+        name = item.get("name") or item.get("dish_id") or "item"
+        line_total = item.get("line_total")
+        if line_total is not None:
+            item_parts.append(f"{qty}x {name} (₹{line_total})")
+        else:
+            item_parts.append(f"{qty}x {name}")
+    items_text = ", ".join(item_parts) if item_parts else "your cart"
+
+    total = preview.get("total")
+    eta = preview.get("eta_minutes")
+    summary = f"Order preview: {items_text}. Total: ₹{total}."
+    if eta is not None:
+        summary += f" ETA: ~{eta} min."
+
+    notes: list[str] = []
+    if preview.get("over_budget"):
+        notes.append("This order is over your budget")
+    if preview.get("requires_reconfirm"):
+        notes.append("This order is above ₹2,000 and requires extra confirmation")
+
+    parts = [summary]
+    if notes:
+        parts.append(". ".join(notes) + ".")
+    if preview.get("confirmation_id"):
+        parts.append(PENDING_PREVIEW_NOT_PLACED_REPLY)
+    else:
+        parts.append(
+            "Your order is NOT placed yet. Acknowledge the warning in the UI and click Confirm."
+        )
+    return " ".join(parts)
+
+
+def claims_order_placed_or_confirmed(text: str) -> bool:
+    """Return True if text claims an order has been placed or confirmed."""
+    if not text:
+        return False
+    for pattern in _ORDER_CLAIM_PATTERNS:
+        for match in pattern.finditer(text):
+            prefix = text[: match.start()]
+            if _NEGATED_PREFIX_RE.search(prefix):
+                continue
+            return True
+    return False
+
+
+def guard_assistant_text(text: str, *, has_pending_preview: bool) -> str:
+    """Replace any model text that falsely claims an order was placed or confirmed."""
+    if claims_order_placed_or_confirmed(text):
+        return (
+            PENDING_PREVIEW_NOT_PLACED_REPLY
+            if has_pending_preview
+            else NO_PENDING_PREVIEW_NOT_PLACED_REPLY
+        )
+    return text
+
+
 def _build_conversation(messages: list[ChatMessage]) -> list[dict[str, Any]]:
     convo: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
     for msg in messages:
@@ -1304,6 +1478,17 @@ async def run_genie_turn(
                 yield {"type": "done", "steps": 0, "limit_reached": False}
                 return
 
+        if (
+            options_key is not None
+            and messages
+            and messages[-1].content != "yes"
+            and get_pending_preview(options_key) is not None
+            and is_non_exact_affirmative(messages[-1].content)
+        ):
+            yield {"type": "assistant", "text": PENDING_PREVIEW_NOT_PLACED_REPLY}
+            yield {"type": "done", "steps": 0, "limit_reached": False}
+            return
+
         if active_client is None or not active_model:
             config = load_llm_config()
             if active_client is None:
@@ -1330,6 +1515,8 @@ async def run_genie_turn(
         turn_option_batches: list[list[dict[str, Any]]] = []
         add_failed_this_turn = False
         drop_extra_content = False
+        turn_preview: dict[str, Any] | None = None
+        has_pending = options_key is not None and get_pending_preview(options_key) is not None
         async with Client(mcp_url, auth=BearerAuth(user_token)) as mcp_client:
             listed = await mcp_client.list_tools()
             allowed_tools = mcp_tools_to_openai(listed.tools)
@@ -1395,12 +1582,24 @@ async def run_genie_turn(
                 tool_calls = _extract_tool_calls(assistant_msg)
 
                 if not tool_calls:
-                    yield {"type": "assistant", "text": content}
+                    reply_text = (
+                        format_preview_reply(turn_preview)
+                        if turn_preview is not None
+                        else guard_assistant_text(content, has_pending_preview=has_pending)
+                    )
+                    yield {"type": "assistant", "text": reply_text}
                     yield {"type": "done", "steps": step, "limit_reached": False}
                     return
 
-                if content.strip():
-                    yield {"type": "assistant", "text": content}
+                if (
+                    content.strip()
+                    and turn_preview is None
+                    and not any(call.name == "preview_order" for call in tool_calls)
+                ):
+                    yield {
+                        "type": "assistant",
+                        "text": guard_assistant_text(content, has_pending_preview=has_pending),
+                    }
 
                 convo.append(
                     {
@@ -1535,11 +1734,16 @@ async def run_genie_turn(
                     if not is_error and name in ("add_to_cart", "view_cart"):
                         yield {"type": "cart", "cart": payload}
                     if not is_error and name == "preview_order":
+                        turn_preview = payload
+                        has_pending = bool(payload.get("confirmation_id"))
                         if options_key is not None:
                             set_pending_preview(options_key, payload)
                         yield {"type": "preview", "preview": payload}
-                    elif is_error and name == "preview_order" and options_key is not None:
-                        clear_pending_preview(options_key)
+                    elif is_error and name == "preview_order":
+                        turn_preview = None
+                        has_pending = False
+                        if options_key is not None:
+                            clear_pending_preview(options_key)
 
                     convo.append(
                         {
@@ -1549,13 +1753,16 @@ async def run_genie_turn(
                         }
                     )
 
-            yield {
-                "type": "assistant",
-                "text": (
-                    f"I reached the maximum of {max_steps} steps before finishing. "
-                    "Please clarify or narrow your request."
-                ),
-            }
+            if turn_preview is not None:
+                yield {"type": "assistant", "text": format_preview_reply(turn_preview)}
+            else:
+                yield {
+                    "type": "assistant",
+                    "text": (
+                        f"I reached the maximum of {max_steps} steps before finishing. "
+                        "Please clarify or narrow your request."
+                    ),
+                }
             yield {"type": "done", "steps": max_steps, "limit_reached": True}
     except Exception as exc:
         yield _error_event_from_exception(exc)

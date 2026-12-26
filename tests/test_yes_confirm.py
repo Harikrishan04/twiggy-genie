@@ -129,17 +129,21 @@ def test_non_exact_yes_does_not_place_order(
     _seed_cart(server_url, token, "r1-veg", 1)
     _preview_turn(server_url, token, conv_id, monkeypatch)
 
-    fake = FakeLLMClient([_text_reply("Please click Confirm or type exactly yes.")])
+    fake = FakeLLMClient([_text_reply("Your order is confirmed!")])
     _install_fake_llm(monkeypatch, fake)
-    _chat(
+    events = _chat(
         server_url,
         token,
         [{"role": "user", "content": reply}],
         conversation_id=conv_id,
     )
-    assert len(fake.calls) == 1
+    assert fake.calls == []
+    assert [e["type"] for e in events] == ["assistant", "done"]
+    assert events[0]["text"] == "Your order is NOT placed yet. Type yes or click Confirm."
+    assert events[1] == {"type": "done", "steps": 0, "limit_reached": False}
     assert _order_rows(auth_database, uid) == []
     assert _cart_rows(auth_database, uid) == [("r1-veg", 1)]
+    assert genie.get_pending_preview(genie._chat_options_key(uid, token, conv_id)) is not None
 
 
 @pytest.mark.parametrize(
