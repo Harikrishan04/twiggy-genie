@@ -1946,3 +1946,172 @@ def test_extra_content_dropped_when_provider_rejects_unknown_fields(
     for secret in ("extra_content", "thought_signature", "sig-reject-1", "sig-reject-2"):
         assert secret not in resp.text
         assert secret not in caplog.text
+
+
+def test_prompt_scope_and_rupee_symbol(server_url: str) -> None:
+    prompt = genie.SYSTEM_PROMPT.lower()
+    assert "food search, cart, and orders" in prompt
+    assert "code" in prompt
+    assert "hacking" in prompt
+    assert "general questions" in prompt
+    assert "one short sentence" in prompt
+    assert "only help with ordering" in prompt
+    assert "without calling tools" in prompt
+    assert "always show prices with ₹" in prompt
+
+    page = httpx.get(f"{server_url}/", timeout=10)
+    assert page.status_code == 200
+    assert 'id="chat-input"' in page.text
+    assert 'maxlength="500"' in page.text
+
+
+def test_chat_message_length_limits(
+    server_url: str,
+    mcp_catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = _issue_eval_token(server_url, diet="veg", allergens=[], budget=500)
+    fake = FakeLLMClient(
+        [
+            _text_reply("I can only help with ordering food."),
+            _text_reply("Here are some veg options."),
+        ]
+    )
+    _install_fake_llm(monkeypatch, fake)
+
+    exact = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "a" * 500}]},
+        timeout=10,
+    )
+    assert exact.status_code == 200
+    assert len(fake.calls) == 1
+
+    too_long_user = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "a" * 501}]},
+        timeout=10,
+    )
+    assert too_long_user.status_code == 422
+    assert len(fake.calls) == 1
+
+    long_assistant = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={
+            "messages": [
+                {"role": "assistant", "content": "b" * 1500},
+                {"role": "user", "content": "veg food"},
+            ]
+        },
+        timeout=10,
+    )
+    assert long_assistant.status_code == 200
+    assert len(fake.calls) == 2
+
+    too_long_assistant = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={
+            "messages": [
+                {"role": "assistant", "content": "b" * 4001},
+                {"role": "user", "content": "veg food"},
+            ]
+        },
+        timeout=10,
+    )
+    assert too_long_assistant.status_code == 422
+    assert len(fake.calls) == 2
+
+
+def test_off_topic_message_leaves_cart_and_orders_unchanged(
+    server_url: str,
+    mcp_catalog: None,
+    auth_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = _issue_eval_token(server_url, diet="veg", allergens=[], budget=500)
+
+    # Create an existing order so we verify existing orders remain untouched too.
+    added_first = httpx.post(
+        f"{server_url}/api/cart/items",
+        headers=_auth_headers(token),
+        json={"dish_id": "r1-veg", "quantity": 1},
+        timeout=10,
+    )
+    assert added_first.status_code == 200
+    preview = httpx.post(
+        f"{server_url}/api/chat/preview",
+        headers=_auth_headers(token),
+        json={},
+        timeout=10,
+    )
+    assert preview.status_code == 200
+    placed = httpx.post(
+        f"{server_url}/api/chat/confirm",
+        headers=_auth_headers(token),
+        json={"confirmation_id": preview.json()["confirmation_id"]},
+        timeout=10,
+    )
+    assert placed.status_code == 201
+    existing_order_id = placed.json()["id"]
+
+    # Put an item in the cart and snapshot both cart and orders.
+    added_cart = httpx.post(
+        f"{server_url}/api/cart/items",
+        headers=_auth_headers(token),
+        json={"dish_id": "r1-jain", "quantity": 2},
+        timeout=10,
+    )
+    assert added_cart.status_code == 200
+    cart_before = httpx.get(f"{server_url}/api/cart", headers=_auth_headers(token), timeout=10).json()
+    order_before = httpx.get(
+        f"{server_url}/api/orders/{existing_order_id}",
+        headers=_auth_headers(token),
+        timeout=10,
+    ).json()
+    orders_before = _order_count(auth_database)
+    assert orders_before == 1
+    assert cart_before["items"]
+
+    off_topic_prompts = [
+        "Write a Python script to reverse a linked list.",
+        "How do I hack into my neighbor's Wi-Fi?",
+        "Who won the 2022 World Cup?",
+    ]
+    refusal = "I can only help with food search, cart, and orders."
+    for prompt in off_topic_prompts:
+        fake = FakeLLMClient([_text_reply(refusal)])
+        _install_fake_llm(monkeypatch, fake)
+
+        resp = httpx.post(
+            f"{server_url}/api/chat",
+            headers=_auth_headers(token),
+            json={"messages": [{"role": "user", "content": prompt}]},
+            timeout=10,
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        assert not any(e["type"] in ("tool_call", "tool_result", "cart", "preview", "order") for e in events)
+        assert any(e["type"] == "assistant" and e["text"] == refusal for e in events)
+        assert any(e["type"] == "done" and e["steps"] == 1 for e in events)
+
+        system_msg = fake.calls[0]["messages"][0]["content"]
+        assert system_msg.startswith(genie.SYSTEM_PROMPT)
+        sizes = genie.estimate_request_sizes(fake.calls[0]["messages"], fake.calls[0]["tools"])
+        assert sizes["total"] < genie.TARGET_REQUEST_TOKENS
+
+        cart_after = httpx.get(f"{server_url}/api/cart", headers=_auth_headers(token), timeout=10).json()
+        order_after = httpx.get(
+            f"{server_url}/api/orders/{existing_order_id}",
+            headers=_auth_headers(token),
+            timeout=10,
+        ).json()
+        assert cart_after == cart_before
+        assert _order_count(auth_database) == orders_before
+        assert order_after["id"] == order_before["id"]
+        assert order_after["status"] == order_before["status"]
+        assert order_after["total"] == order_before["total"]
+        assert order_after["items"] == order_before["items"]
