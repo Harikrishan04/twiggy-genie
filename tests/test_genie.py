@@ -1520,11 +1520,15 @@ def test_prompt_search_first_and_conflict_rules() -> None:
     prompt = genie.SYSTEM_PROMPT.lower()
     assert "price and spice are optional" in prompt
     assert "search first" in prompt
+    assert "restaurant_name" in prompt
     assert "dish_name" in prompt
     assert "something nice" in prompt
+    assert "unavailable" in prompt
     assert "conflicts with the user's allergens or diet" in prompt
     assert "never add it" in prompt
     assert "safe alternatives" in prompt
+    assert "up to 3" in prompt
+    assert "never add alternatives unasked" in prompt
 
 
 def test_user_profile_context_and_dish_name_tool_schema(
@@ -1567,11 +1571,14 @@ def test_user_profile_context_and_dish_name_tool_schema(
     assert resp.status_code == 200
     events = _parse_sse(resp.text)
 
-    # Tool schema exposes optional nullable dish_name and mentions it in description.
+    # Tool schema exposes optional nullable dish_name and restaurant_name and mentions both in description.
     search_tool = next(t for t in fake.calls[0]["tools"] if t["function"]["name"] == "search_restaurants")
     assert "dish_name" in search_tool["function"]["description"]
+    assert "restaurant_name" in search_tool["function"]["description"]
     dish_name_schema = search_tool["function"]["parameters"]["properties"]["dish_name"]
     assert "string" in dish_name_schema["type"] and "null" in dish_name_schema["type"]
+    rest_name_schema = search_tool["function"]["parameters"]["properties"]["restaurant_name"]
+    assert "string" in rest_name_schema["type"] and "null" in rest_name_schema["type"]
 
     # System prompt includes profile context and stays under budget.
     sys_msg = fake.calls[0]["messages"][0]["content"]
@@ -1591,6 +1598,51 @@ def test_user_profile_context_and_dish_name_tool_schema(
     assert "r1-prawn" not in safe_ids
     assert "r1-veg" in safe_ids
     assert not any(e["type"] == "tool_call" and e["name"] == "add_to_cart" for e in events)
+
+
+def test_genie_restaurant_name_filter_and_unavailable_fallback(
+    server_url: str,
+    mcp_catalog: None,
+    auth_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with psycopg.connect(auth_database) as conn:
+        conn.execute(
+            "UPDATE restaurants SET name = 'Dosa Corner 7' WHERE id = 'r1';"
+            "UPDATE restaurants SET name = 'Dosa Corner Closed' WHERE id = 'closed';"
+        )
+
+    token = _issue_eval_token(server_url, city="Mumbai", diet="veg", allergens=["dairy"], budget=1000)
+    fake = FakeLLMClient(
+        [
+            _tool_reply(("s1", "search_restaurants", {"restaurant_name": "Dosa Corner"})),
+            _tool_reply(("s2", "search_restaurants", {"cuisine": "Martian"})),
+            _tool_reply(("s3", "search_restaurants", {})),
+            _text_reply("No Martian food is available for your profile. Safe options: veg dish, jain dish."),
+        ]
+    )
+    _install_fake_llm(monkeypatch, fake)
+
+    resp = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "Show Dosa Corner or Martian food"}]},
+        timeout=20,
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    tool_results = [e for e in events if e["type"] == "tool_result"]
+    assert [r["id"] for r in tool_results[0]["result"]["restaurants"]] == ["r1"]
+    dish_ids = {d["id"] for d in tool_results[0]["result"]["restaurants"][0]["dishes"]}
+    assert "r1-dairy" not in dish_ids
+    assert "r1-meat" not in dish_ids
+    assert "description" not in json.dumps(tool_results[0]["result"]).lower()
+    assert tool_results[1]["result"]["restaurants"] == []
+    assert tool_results[2]["result"]["restaurants"]
+    assert not any(e["type"] == "tool_call" and e["name"] == "add_to_cart" for e in events)
+    sizes = genie.estimate_request_sizes(fake.calls[-1]["messages"], fake.calls[-1]["tools"])
+    assert sizes["total"] < genie.TARGET_REQUEST_TOKENS
 
 
 def test_tool_call_extra_content_preserved_across_reorder_sanitize_trim_and_compaction(

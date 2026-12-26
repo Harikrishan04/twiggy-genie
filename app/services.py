@@ -12,7 +12,7 @@ import jwt
 import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, ValidationInfo, field_validator, model_validator
 from pwdlib import PasswordHash
 
 load_dotenv()
@@ -283,6 +283,7 @@ MAX_MENU_DISHES = 100
 
 class RestaurantSearch(InputModel):
     cuisine: str | None = Field(default=None, min_length=1, max_length=100)
+    restaurant_name: str | None = Field(default=None, min_length=1, max_length=100)
     dish_name: str | None = Field(default=None, min_length=1, max_length=100)
     veg: bool | None = None
     max_price: int | None = Field(default=None, ge=0)
@@ -292,16 +293,16 @@ class RestaurantSearch(InputModel):
     max_eta: int | None = Field(default=None, ge=0)
     limit: int = Field(default=20, ge=1, le=MAX_SEARCH_RESULTS)
 
-    @field_validator("dish_name")
+    @field_validator("restaurant_name", "dish_name")
     @classmethod
-    def valid_dish_name(cls, value: str | None) -> str | None:
+    def valid_search_name(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value is None:
             return None
         if "\x00" in value:
-            raise ValueError("dish_name cannot contain NUL bytes")
+            raise ValueError(f"{info.field_name} cannot contain NUL bytes")
         cleaned = value.strip()
         if not cleaned:
-            raise ValueError("dish_name cannot be blank")
+            raise ValueError(f"{info.field_name} cannot be blank")
         return cleaned
 
 
@@ -410,6 +411,9 @@ def search_restaurants(user_id: UUID, filters: RestaurantSearch) -> list[Restaur
     if filters.cuisine:
         clauses.append("lower(cuisine) = lower(%s)")
         params.append(filters.cuisine)
+    if filters.restaurant_name is not None:
+        clauses.append(r"name ILIKE %s ESCAPE '\'")
+        params.append(f"%{_escape_like(filters.restaurant_name)}%")
     with database() as conn:
         rows = conn.execute(
             f"SELECT {RESTAURANT_COLUMNS} FROM restaurants WHERE "

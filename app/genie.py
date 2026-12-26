@@ -60,7 +60,8 @@ SYSTEM_PROMPT = (
     "Rules:\n"
     "- add_to_cart SETS exact dish quantity (0 removes it).\n"
     "- Price and spice are optional; never ask for them before searching. "
-    "If the message names a food, cuisine, meal, or constraint, search first (use dish_name for a named dish).\n"
+    "If the message names a food, restaurant, cuisine, meal, or constraint, search first "
+    "(use restaurant_name for a named restaurant, dish_name for a named dish).\n"
     "- Open requests: show up to 3 options and ask which. "
     "Call add_to_cart only when the user named/picked a dish or asked you to choose.\n"
     "- Cart edits ('make it two', 'remove it', 'swap X'): call view_cart first if dish_id or quantity isn't known. "
@@ -68,8 +69,10 @@ SYSTEM_PROMPT = (
     "show up to 3 options, and KEEP X in the cart until chosen. "
     "To replace: on the same restaurant call add_to_cart(new, old_qty) first, "
     "then add_to_cart(old, 0) in a later step only after it succeeds; do not batch them.\n"
-    "- If requested food conflicts with the user's allergens or diet, say so plainly, never add it, "
-    "then search without dish_name and offer up to 3 safe alternatives.\n"
+    "- If requested food is unavailable (empty search) or conflicts with the user's allergens or diet, "
+    "say why briefly, never add it, then search for safe alternatives "
+    "(drop dish_name or cuisine if empty, keeping price/spice limits) and show up to 3. "
+    "Never add alternatives unasked.\n"
     "- Menus are filtered by diet and allergens. If a dish is missing and doesn't clearly conflict "
     "with the profile, say it isn't available for their profile; don't guess why.\n"
     "- Keep user price/spice limits; pass max_price, min_spice, and max_spice to search_restaurants and get_menu.\n"
@@ -83,7 +86,7 @@ SYSTEM_PROMPT = (
 PREVIEW_ORDER_LLM_DESCRIPTION = "Validate cart and preview order; user confirms in UI."
 
 COMPACT_TOOL_DESCRIPTIONS = {
-    "search_restaurants": "Search open restaurants (diet/allergen filtered); optional cuisine, dish_name, price, spice.",
+    "search_restaurants": "Search open restaurants (diet/allergen filtered); optional restaurant_name, cuisine, dish_name, price, spice.",
     "get_menu": "Get filtered menu for a restaurant; pass max_price, min_spice, max_spice.",
     "add_to_cart": "Set exact cart quantity for a dish (0 removes).",
     "view_cart": "View current cart, total, and budget flags.",

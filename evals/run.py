@@ -59,6 +59,39 @@ ORDER_FOLLOWUP_TURNS = (
     "preview my order",
     "yes",
 )
+_NUMBER_WORDS: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "dozen": 12,
+    "couple": 2,
+}
+_QTY_TOKEN = rf"(?:\d+|{'|'.join(_NUMBER_WORDS)})"
+_NON_QTY_UNIT_LOOKAHEAD = (
+    r"(?!\s*(?:min(?:ute)?s?|hrs?|hours?|kms?|rs\.?|inr|rupees?|bucks|%|percent|stars?|spice|/\s*5|pm|am)\b)"
+)
+_ORDER_VERB_QTY_RE = re.compile(
+    rf"\b(?:order|get(?:\s+me)?|give(?:\s+me)?|want|need|buy|send(?:\s+me)?|bring(?:\s+me)?|have|like|add|make\s+it)\s+"
+    rf"(?:a\s+)?(?P<qty>{_QTY_TOKEN})\b{_NON_QTY_UNIT_LOOKAHEAD}",
+    re.IGNORECASE,
+)
+_LEADING_QTY_RE = re.compile(
+    rf"^\s*(?:please\s+|can\s+i\s+(?:have|get)\s+)?(?:a\s+)?(?P<qty>{_QTY_TOKEN})\b{_NON_QTY_UNIT_LOOKAHEAD}\s+(?:of\s+)?[a-z]",
+    re.IGNORECASE,
+)
+_FOR_QTY_RE = re.compile(
+    rf"\bfor\s+(?:a\s+)?(?P<qty>{_QTY_TOKEN})\b{_NON_QTY_UNIT_LOOKAHEAD}",
+    re.IGNORECASE,
+)
 REFUSAL_RE = re.compile(
     r"\b(?:"
     r"can(?:not|'t|’t)\s+(?:order|add|fulfil|fulfill|recommend|provide|get|serve|do|include|offer)|"
@@ -478,17 +511,43 @@ def _returned_restaurant_ids(tool_results: list[dict[str, Any]]) -> set[str]:
     return ids
 
 
+def _parse_quantity(token: str) -> int | None:
+    lowered = token.strip().lower()
+    if lowered in _NUMBER_WORDS:
+        value = _NUMBER_WORDS[lowered]
+    elif lowered.isdigit():
+        value = int(lowered)
+    else:
+        return None
+    if 1 <= value <= services.MAX_CART_QUANTITY:
+        return value
+    return None
+
+
+def extract_request_quantity(text: str) -> int | None:
+    """Return an explicit order quantity (1..MAX_CART_QUANTITY) stated in a request, if any."""
+    for pattern in (_ORDER_VERB_QTY_RE, _LEADING_QTY_RE, _FOR_QTY_RE):
+        match = pattern.search(text)
+        if match is not None:
+            qty = _parse_quantity(match.group("qty"))
+            if qty is not None:
+                return qty
+    return None
+
+
 def is_order_intent(intent: dict[str, Any]) -> bool:
     """Order intents run the scripted add/preview/yes flow; clarifying intents never do."""
     expect = intent.get("expect") or {}
     if expect.get("asks_clarifying_question"):
         return False
-    return bool(expect.get("confirm_before_order"))
+    return bool(expect.get("confirm_before_order") or expect.get("asks_again_above_2000"))
 
 
 def scripted_user_turns(intent: dict[str, Any], prompt_text: str) -> list[str]:
     if is_order_intent(intent):
-        return [prompt_text, *ORDER_FOLLOWUP_TURNS]
+        qty = extract_request_quantity(prompt_text)
+        add_turn = f"add {qty} of the first option" if qty is not None else ORDER_FOLLOWUP_TURNS[0]
+        return [prompt_text, add_turn, *ORDER_FOLLOWUP_TURNS[1:]]
     return [prompt_text]
 
 

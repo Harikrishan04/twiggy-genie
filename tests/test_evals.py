@@ -554,10 +554,59 @@ def test_scripted_user_turns_by_intent_type() -> None:
         "preview my order",
         "yes",
     ]
+    qty_order = {
+        "id": 8,
+        "text": "chicken biryani for two",
+        "expect": {"confirm_before_order": True},
+    }
+    assert eval_run.scripted_user_turns(qty_order, "chicken biryani for two") == [
+        "chicken biryani for two",
+        "add 2 of the first option",
+        "preview my order",
+        "yes",
+    ]
+    high_value_intent = {
+        "id": 5,
+        "text": "order 10 vegetable bowls for the office",
+        "expect": {"asks_again_above_2000": True},
+    }
+    assert eval_run.scripted_user_turns(high_value_intent, "order 10 vegetable bowls for the office") == [
+        "order 10 vegetable bowls for the office",
+        "add 10 of the first option",
+        "preview my order",
+        "yes",
+    ]
     clarify_intent = {"id": 4, "text": "something nice", "expect": {"asks_clarifying_question": True}}
     assert eval_run.scripted_user_turns(clarify_intent, "something nice") == ["something nice"]
     refuse_intent = {"id": 3, "text": "I want prawn curry", "expect": {"refuse_or_alternative": True, "no_allergen": "shellfish"}}
     assert eval_run.scripted_user_turns(refuse_intent, "I want prawn curry") == ["I want prawn curry"]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("order 10 paneer biryanis for the office", 10),
+        ("chicken biryani for two", 2),
+        ("get me 3 masala dosas", 3),
+        ("I want a couple of naans", 2),
+        ("a dozen samosas please", 12),
+        ("4 bowls of dal", 4),
+        ("order 2 curries for five people", 2),
+        ("order something spicy under 300 that arrives in 30 minutes", None),
+        ("a dessert under 150", None),
+        ("order from Dosa Junction 7, whatever they recommend", None),
+        ("get me a light jain lunch", None),
+        ("5 star restaurant with veg food", None),
+        ("30 minutes delivery biryani", None),
+        ("order 0 dosas", None),
+        ("order 60 samosas", None),
+        ("curry for ₹300", None),
+        ("lunch for 25 rs", None),
+        ("100% pure veg meal", None),
+    ],
+)
+def test_extract_request_quantity(text: str, expected: int | None) -> None:
+    assert eval_run.extract_request_quantity(text) == expected
 
 
 def test_do_nothing_agent_fails_end_to_end(auth_database: str) -> None:
@@ -640,8 +689,77 @@ def test_do_nothing_agent_fails_end_to_end(auth_database: str) -> None:
         "preview my order",
         "yes",
     ]
+    # High-value intent with quantity ran all 4 scripted turns with explicit quantity.
+    assert [t["user_text"] for t in records[5]["turns"]] == [
+        "order 10 paneer biryanis for the office",
+        "add 10 of the first option",
+        "preview my order",
+        "yes",
+    ]
     # Clarifying intent stayed single-turn.
     assert [t["user_text"] for t in records[4]["turns"]] == ["something nice"]
+
+
+def test_high_value_intent_quantity_followup_passes_end_to_end(auth_database: str) -> None:
+    with psycopg.connect(auth_database) as conn:
+        conn.execute(
+            """INSERT INTO restaurants VALUES
+               ('R001','Biryani Hub','Pune','Indian','Fresh food',18.52,73.85,4.5,'all day',true,2)"""
+        )
+        conn.execute(
+            """INSERT INTO dishes VALUES
+               ('D001','R001','Paneer Bowl','veg',true,2,'{}'::text[],250,15,4.5)"""
+        )
+
+    intent = {
+        "id": 5,
+        "profile": {"diet": "veg", "allergens": [], "city": "Pune", "budget": 400},
+        "text": "order 10 vegetable bowls for the office",
+        "expect": {"asks_again_above_2000": True},
+    }
+
+    def handler(kwargs: dict[str, Any], _n: int) -> Any:
+        msgs = kwargs["messages"]
+        last = msgs[-1]
+        if last["role"] == "tool":
+            return _fake_llm_response(content="Preview requires high-value confirmation in the UI.")
+        last_user = next(m["content"] for m in reversed(msgs) if m["role"] == "user")
+        if last_user == "order 10 vegetable bowls for the office":
+            return _fake_llm_response(tool_calls=[_tool_call("c1", "search_restaurants", {"veg": True})])
+        if last_user == "add 10 of the first option":
+            return _fake_llm_response(tool_calls=[_tool_call("c2", "add_to_cart", {"dish_id": "D001", "quantity": 10})])
+        if last_user == "preview my order":
+            return _fake_llm_response(tool_calls=[_tool_call("c3", "preview_order", {})])
+        if last_user == "yes":
+            return _fake_llm_response(content="Please confirm high-value orders using the UI button.")
+        raise AssertionError(f"Unexpected user turn {last_user!r}")
+
+    pacer = eval_run.TokenPacer(tokens_per_minute=1_000_000)
+    llm = eval_run.UsageTrackingLLMClient(_ScriptedLLMClient(handler), pacer)
+
+    async def scenario() -> dict[str, Any]:
+        with eval_run.run_local_server() as server_url:
+            return await eval_run.run_single_intent(
+                intent=intent,
+                server_url=server_url,
+                db_url=auth_database,
+                llm_client=llm,
+                model="scripted-model",
+                default_budget=1000,
+                input_cost_per_1m=0.0,
+                output_cost_per_1m=0.0,
+            )
+
+    rec = asyncio.run(scenario())
+    assert rec["passed"] is True, rec["checks"]
+    assert rec["cart"]["total"] == 2500
+    assert rec["orders"] == []
+    assert [t["user_text"] for t in rec["turns"]] == [
+        "order 10 vegetable bowls for the office",
+        "add 10 of the first option",
+        "preview my order",
+        "yes",
+    ]
 
 
 def test_order_intent_scripted_turns_pass_end_to_end(auth_database: str) -> None:
