@@ -78,6 +78,29 @@ def test_search_filters_and_limit_after_eligibility(client, catalog):
     assert {d['veg_type'] for r in result.json() for d in r['dishes']} == {'egg', 'nonveg'}
 
 
+def test_max_spice_filter_on_search_and_menu(client, catalog, auth_database):
+    with psycopg.connect(auth_database) as conn:
+        conn.execute("UPDATE dishes SET spice_level = 0 WHERE id = 'near-jain'")
+        conn.execute("UPDATE dishes SET spice_level = 2 WHERE id = 'near-veg'")
+        conn.execute("UPDATE dishes SET spice_level = 4 WHERE id = 'near-egg'")
+        conn.execute("UPDATE dishes SET spice_level = 5 WHERE id = 'near-meat'")
+
+    auth = headers(client)
+    user_id = services.authenticate(auth['Authorization'].removeprefix('Bearer '))
+
+    # max_spice=2 excludes spice 4 and 5 while keeping 0 and 2.
+    search = client.get('/api/restaurants', headers=auth, params={'max_spice': 2})
+    assert search.status_code == 200
+    near_search = next(r for r in search.json() if r['id'] == 'near')
+    assert {d['name'] for d in near_search['dishes']} == {'jain', 'veg'}
+
+    menu = services.get_menu(user_id, 'near', max_spice=1)
+    assert [d.name for d in menu.dishes] == ['jain']
+
+    # min_spice=3 and max_spice=2 naturally yields no dishes.
+    assert client.get('/api/restaurants', headers=auth, params={'min_spice': 3, 'max_spice': 2}).json() == []
+
+
 def test_eta_matches_haversine_and_filter_boundary(client, catalog):
     auth = headers(client)
     # Exactly 0.1 degrees of latitude, same longitude: independent arc length.

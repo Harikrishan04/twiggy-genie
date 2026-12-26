@@ -286,6 +286,7 @@ class RestaurantSearch(InputModel):
     veg: bool | None = None
     max_price: int | None = Field(default=None, ge=0)
     min_spice: int | None = Field(default=None, ge=0, le=5)
+    max_spice: int | None = Field(default=None, ge=0, le=5)
     min_rating: float | None = Field(default=None, ge=0, le=5)
     max_eta: int | None = Field(default=None, ge=0)
     limit: int = Field(default=20, ge=1, le=MAX_SEARCH_RESULTS)
@@ -365,6 +366,9 @@ def _menu_dishes(
     if filters.min_spice is not None:
         clauses.append("d.spice_level >= %s")
         params.append(filters.min_spice)
+    if filters.max_spice is not None:
+        clauses.append("d.spice_level <= %s")
+        params.append(filters.max_spice)
     return conn.execute(
         f"SELECT {DISH_COLUMNS} FROM dishes d WHERE " + " AND ".join(clauses)
         + " ORDER BY d.id", params,
@@ -411,8 +415,9 @@ def get_menu(
     *,
     max_price: int | None = None,
     min_spice: int | None = None,
+    max_spice: int | None = None,
 ) -> RestaurantResult:
-    filters = RestaurantSearch(max_price=max_price, min_spice=min_spice)
+    filters = RestaurantSearch(max_price=max_price, min_spice=min_spice, max_spice=max_spice)
     profile = get_profile(user_id)
     with database() as conn:
         row = conn.execute(
