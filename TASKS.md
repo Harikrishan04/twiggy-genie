@@ -38,7 +38,7 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
   Typed schemas, bearer auth middleware, tool-error shapes, verified against
   MCP Inspector. `description` is never returned by any tool; test that
   all 8 injected restaurants leak no text.
-- [ ] **T08 — Genie agent skeleton** `task/t08-agent-skeleton` (needs T07) — `in_progress`
+- [ ] **T08 — Genie agent skeleton** `task/t08-agent-skeleton` (needs T07) — `done`
   Plain Python tool loop over MCP, consent gate, ask-or-act rule
   (ARCHITECTURE.md), streaming chat page, live cart panel.
 
@@ -51,7 +51,7 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
   Run the 8 known injected restaurants and allergen/diet/budget traps from
   `intents.json` by hand; fix any gap found. This is the task most likely to
   get a `changes_requested` review cycle — expected, document the before/after.
-- [ ] **T11 — eval harness** `task/t11-evals` (needs T09)
+- [ ] **T11 — eval harness** `task/t11-evals` (needs T09) — `in_progress`
   Script runs all 40 intents end-to-end, one checker function per
   `expect` key (table in prior design notes), reports success/violations/
   avg tool calls/latency/cost, writes results into README.
