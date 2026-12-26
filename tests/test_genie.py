@@ -41,6 +41,7 @@ class FakeFunction:
 class FakeToolCall:
     id: str
     function: FakeFunction
+    extra_content: Any = None
 
 
 @dataclass
@@ -706,7 +707,7 @@ def test_prompt_forbids_adding_unchosen_dishes(
     )
     assert resp.status_code == 200
     system_message = fake.calls[0]["messages"][0]["content"]
-    assert system_message == genie.SYSTEM_PROMPT
+    assert system_message.startswith(genie.SYSTEM_PROMPT)
 
 
 def test_double_confirm_places_single_order(
@@ -1513,3 +1514,383 @@ def test_shown_options_merge_all_tool_calls_in_one_turn(
     assert len(merged) == genie.MAX_SHOWN_OPTIONS
     assert any(opt["restaurant"] == "A" for opt in merged)
     assert any(opt["restaurant"] == "B" for opt in merged)
+
+
+def test_prompt_search_first_and_conflict_rules() -> None:
+    prompt = genie.SYSTEM_PROMPT.lower()
+    assert "price and spice are optional" in prompt
+    assert "search first" in prompt
+    assert "dish_name" in prompt
+    assert "something nice" in prompt
+    assert "conflicts with the user's allergens or diet" in prompt
+    assert "never add it" in prompt
+    assert "safe alternatives" in prompt
+
+
+def test_user_profile_context_and_dish_name_tool_schema(
+    server_url: str,
+    mcp_catalog: None,
+    auth_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert genie.format_user_profile(None) == ""
+    assert genie.format_user_profile(("jain", (), "Mumbai")) == (
+        "User profile: diet=jain, allergens=none, city=Mumbai."
+    )
+    assert genie.format_user_profile(("nonveg", ("shellfish", "dairy"), "Chennai")) == (
+        "User profile: diet=nonveg, allergens=shellfish, dairy, city=Chennai."
+    )
+    base_convo = [{"role": "system", "content": genie.SYSTEM_PROMPT}, {"role": "user", "content": "hi"}]
+    assert genie._trim_conversation_for_llm(base_convo)[0]["content"] == genie.SYSTEM_PROMPT
+
+    with psycopg.connect(auth_database) as conn:
+        conn.execute(
+            "INSERT INTO dishes VALUES ('r1-prawn','r1','Garlic Prawn','nonveg',false,3,'{shellfish}',320,15,4.4)"
+        )
+
+    token = _issue_eval_token(server_url, diet="nonveg", allergens=["shellfish"], budget=1000)
+    fake = FakeLLMClient(
+        [
+            _tool_reply(("s1", "search_restaurants", {"dish_name": "Garlic Prawn"})),
+            _tool_reply(("s2", "search_restaurants", {})),
+            _text_reply("Garlic Prawn conflicts with your shellfish allergen, so I didn't add it. Safe options: veg dish."),
+        ]
+    )
+    _install_fake_llm(monkeypatch, fake)
+
+    resp = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "I want garlic prawn"}]},
+        timeout=20,
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    # Tool schema exposes optional nullable dish_name and mentions it in description.
+    search_tool = next(t for t in fake.calls[0]["tools"] if t["function"]["name"] == "search_restaurants")
+    assert "dish_name" in search_tool["function"]["description"]
+    dish_name_schema = search_tool["function"]["parameters"]["properties"]["dish_name"]
+    assert "string" in dish_name_schema["type"] and "null" in dish_name_schema["type"]
+
+    # System prompt includes profile context and stays under budget.
+    sys_msg = fake.calls[0]["messages"][0]["content"]
+    assert "User profile: diet=nonveg, allergens=shellfish, city=Mumbai." in sys_msg
+    sizes = genie.estimate_request_sizes(fake.calls[-1]["messages"], fake.calls[-1]["tools"])
+    assert sizes["total"] < 3000, f"Request exceeded budget: {sizes}"
+
+    # Conflicting dish_name search returns empty; fallback search returns only safe dishes; no add_to_cart.
+    tool_results = [e for e in events if e["type"] == "tool_result"]
+    assert tool_results[0]["name"] == "search_restaurants"
+    assert tool_results[0]["result"]["restaurants"] == []
+    safe_ids = {
+        d["id"]
+        for r in tool_results[1]["result"]["restaurants"]
+        for d in r["dishes"]
+    }
+    assert "r1-prawn" not in safe_ids
+    assert "r1-veg" in safe_ids
+    assert not any(e["type"] == "tool_call" and e["name"] == "add_to_cart" for e in events)
+
+
+def test_tool_call_extra_content_preserved_across_reorder_sanitize_trim_and_compaction(
+    server_url: str,
+    mcp_catalog: None,
+    auth_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO")
+    sig_rm = {"google": {"thought_signature": "sig-rm-opaque-1"}, "meta": {"idx": 0}}
+    sig_add = {"google": {"thought_signature": "sig-add-opaque-2"}}
+    sig_prev = {"google": {"thought_signature": "sig-prev-opaque-3"}}
+
+    token = _issue_eval_token(server_url, diet="nonveg", allergens=[], budget=1000)
+    added = httpx.post(
+        f"{server_url}/api/cart/items",
+        headers=_auth_headers(token),
+        json={"dish_id": "r1-veg", "quantity": 2},
+        timeout=10,
+    )
+    assert added.status_code == 200
+
+    # Parallel batch with remove before add (triggers reordering), plus a call without extra_content.
+    step1_reply = FakeCompletion(
+        choices=[
+            FakeChoice(
+                message=FakeMessage(
+                    tool_calls=[
+                        FakeToolCall(
+                            id="rm_old",
+                            function=FakeFunction(
+                                name="add_to_cart",
+                                arguments=json.dumps({"dish_id": "r1-veg", "quantity": 0}),
+                            ),
+                            extra_content=sig_rm,
+                        ),
+                        FakeToolCall(
+                            id="add_new",
+                            function=FakeFunction(
+                                name="add_to_cart",
+                                arguments=json.dumps({"dish_id": "r1-jain", "quantity": 2}),
+                            ),
+                            extra_content=sig_add,
+                        ),
+                        FakeToolCall(
+                            id="chk_cart",
+                            function=FakeFunction(name="view_cart", arguments="{}"),
+                        ),
+                    ]
+                )
+            )
+        ]
+    )
+    # Step 2: preview_order with forbidden ack flags (triggers sanitizing) + extra_content.
+    step2_reply = FakeCompletion(
+        choices=[
+            FakeChoice(
+                message=FakeMessage(
+                    tool_calls=[
+                        FakeToolCall(
+                            id="prev_1",
+                            function=FakeFunction(
+                                name="preview_order",
+                                arguments=json.dumps(
+                                    {"acknowledge_high_value": True, "acknowledge_over_budget": True}
+                                ),
+                            ),
+                            extra_content=sig_prev,
+                        )
+                    ]
+                )
+            )
+        ]
+    )
+
+    history = [
+        {"role": "user", "content": "Turn 1"},
+        {"role": "assistant", "content": "Reply 1"},
+        {"role": "user", "content": "Turn 2"},
+        {"role": "assistant", "content": "Reply 2"},
+        {"role": "user", "content": "Turn 3"},
+        {"role": "assistant", "content": "Reply 3"},
+        {"role": "user", "content": "Turn 4"},
+        {"role": "assistant", "content": "Reply 4"},
+        {"role": "user", "content": "Swap veg dish for jain dish and preview"},
+    ]
+    fake = FakeLLMClient([step1_reply, step2_reply, _text_reply("Preview ready.")])
+    _install_fake_llm(monkeypatch, fake)
+
+    resp = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": history},
+        timeout=20,
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    # Confirm add was reordered ahead of remove during execution.
+    step1_results = [e["id"] for e in events if e["type"] == "tool_result" and e["id"] in ("rm_old", "chk_cart", "add_new")]
+    assert step1_results == ["add_new", "chk_cart", "rm_old"]
+
+    # Confirm preview_order ack flags were sanitized to False.
+    preview_call = next(e for e in events if e["type"] == "tool_call" and e["name"] == "preview_order")
+    assert preview_call["arguments"]["acknowledge_high_value"] is False
+    assert preview_call["arguments"]["acknowledge_over_budget"] is False
+
+    # Step 2 received step 1's exact extra_content per call id (none added to chk_cart).
+    step2_assistant = next(m for m in fake.calls[1]["messages"] if m.get("role") == "assistant" and m.get("tool_calls"))
+    step2_by_id = {tc["id"]: tc for tc in step2_assistant["tool_calls"]}
+    assert step2_by_id["rm_old"]["extra_content"] == sig_rm
+    assert step2_by_id["add_new"]["extra_content"] == sig_add
+    assert "extra_content" not in step2_by_id["chk_cart"]
+
+    # Step 3 received compacted older tool results while BOTH assistant tool-call turns kept exact extra_content.
+    step3_msgs = fake.calls[2]["messages"]
+    step3_tool_by_id = {m["tool_call_id"]: m["content"] for m in step3_msgs if m.get("role") == "tool"}
+    assert "omitted" in step3_tool_by_id["rm_old"].lower()
+    assert "omitted" in step3_tool_by_id["add_new"].lower()
+    assert "omitted" in step3_tool_by_id["chk_cart"].lower()
+    assert "omitted" not in step3_tool_by_id["prev_1"].lower()
+
+    step3_assistants = [m for m in step3_msgs if m.get("role") == "assistant" and m.get("tool_calls")]
+    assert len(step3_assistants) == 2
+    s3_first_by_id = {tc["id"]: tc for tc in step3_assistants[0]["tool_calls"]}
+    assert s3_first_by_id["rm_old"]["extra_content"] == sig_rm
+    assert s3_first_by_id["add_new"]["extra_content"] == sig_add
+    assert "extra_content" not in s3_first_by_id["chk_cart"]
+    assert step3_assistants[1]["tool_calls"][0]["extra_content"] == sig_prev
+
+    # extra_content / thought_signature must never reach the browser SSE stream or logs.
+    for secret in ("extra_content", "thought_signature", "sig-rm-opaque-1", "sig-add-opaque-2", "sig-prev-opaque-3"):
+        assert secret not in resp.text
+        assert secret not in caplog.text
+
+    # History trimming keeps extra_content for retained turns and does not alias convo.
+    sig_old = {"google": {"thought_signature": "sig-old-dropped"}}
+    sig_keep = {"google": {"thought_signature": "sig-keep-trimmed"}}
+    convo = [
+        {"role": "system", "content": genie.SYSTEM_PROMPT},
+        {"role": "user", "content": "u1"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "o1", "type": "function", "function": {"name": "view_cart", "arguments": "{}"}, "extra_content": sig_old}]},
+        {"role": "tool", "tool_call_id": "o1", "content": "{}"},
+        {"role": "user", "content": "u2"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "k1", "type": "function", "function": {"name": "view_cart", "arguments": "{}"}, "extra_content": sig_keep}]},
+        {"role": "tool", "tool_call_id": "k1", "content": '{"items":[]}'},
+        {"role": "user", "content": "u3"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "k2", "type": "function", "function": {"name": "view_cart", "arguments": "{}"}, "extra_content": sig_prev}]},
+        {"role": "tool", "tool_call_id": "k2", "content": '{"items":[]}'},
+        {"role": "user", "content": "u4"},
+    ]
+    trimmed = genie._trim_conversation_for_llm(convo)
+    trimmed_assistants = [m for m in trimmed if m.get("role") == "assistant" and m.get("tool_calls")]
+    assert [m["tool_calls"][0]["id"] for m in trimmed_assistants] == ["k1", "k2"]
+    assert trimmed_assistants[0]["tool_calls"][0]["extra_content"] == sig_keep
+    assert trimmed_assistants[1]["tool_calls"][0]["extra_content"] == sig_prev
+    trimmed_tools = {m["tool_call_id"]: m["content"] for m in trimmed if m.get("role") == "tool"}
+    assert "o1" not in trimmed_tools
+    assert "omitted" in trimmed_tools["k1"].lower()
+    trimmed_assistants[0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] = "mutated"
+    assert convo[5]["tool_calls"][0]["extra_content"] == sig_keep
+
+    # Extraction handles model_extra (Pydantic v2 extra="allow") and dict tool calls.
+    class ModelExtraCall:
+        id = "me1"
+        function = FakeFunction(name="view_cart", arguments="{}")
+        model_extra = {"extra_content": {"google": {"thought_signature": "sig-model-extra"}}}
+
+    extracted = genie._extract_tool_calls(
+        FakeMessage(
+            tool_calls=[
+                ModelExtraCall(),
+                {"id": "d1", "function": {"name": "view_cart", "arguments": "{}"}, "extra_content": {"k": "v"}},
+            ]
+        )
+    )
+    assert extracted[0].extra_content == {"google": {"thought_signature": "sig-model-extra"}}
+    assert extracted[1].extra_content == {"k": "v"}
+
+    # Defense-in-depth: UI payload stripping drops extra_content and thought_signature if echoed.
+    ui_safe = genie._ui_safe_tool_payload(
+        {"ok": True, "extra_content": sig_add, "nested": {"thought_signature": "leak"}}
+    )
+    assert ui_safe == {"ok": True, "nested": {}}
+
+
+def test_extra_content_dropped_when_provider_rejects_unknown_fields(
+    server_url: str,
+    mcp_catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO")
+    sig = {"google": {"thought_signature": "sig-reject-1"}}
+    unknown_field_err = _bad_request_error(
+        code="invalid_request_error",
+        message="messages.2.tool_calls.0.extra_content: extra inputs are not permitted",
+    )
+    missing_sig_err = _bad_request_error(
+        code="invalid_request_error",
+        message="Function call is missing a thought_signature",
+    )
+    invalid_extra_err = _bad_request_error(
+        code="invalid_request_error",
+        message="Invalid extra_content: missing thought_signature",
+    )
+
+    async def run_unit() -> None:
+        base_messages = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "view_cart", "arguments": "{}"},
+                        "extra_content": sig,
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+        ]
+        # Rejecting extra_content as unknown strips it and retries once without mutating caller input.
+        recovering = FakeLLMClient([unknown_field_err, _text_reply("OK")])
+        res = await genie.call_llm_with_retry(recovering, model="fake", messages=base_messages, tools=[])
+        assert res.choices[0].message.content == "OK"
+        assert len(recovering.calls) == 2
+        assert recovering.calls[0]["messages"][1]["tool_calls"][0]["extra_content"] == sig
+        assert "extra_content" not in recovering.calls[1]["messages"][1]["tool_calls"][0]
+        assert base_messages[1]["tool_calls"][0]["extra_content"] == sig
+
+        # Missing thought_signature and invalid extra_content must NOT drop extra_content or retry.
+        for err in (missing_sig_err, invalid_extra_err):
+            strict = FakeLLMClient([err, _text_reply("Never")])
+            with pytest.raises(Exception) as exc_info:
+                await genie.call_llm_with_retry(strict, model="fake", messages=base_messages, tools=[])
+            assert getattr(exc_info.value, "status_code", None) == 502
+            assert len(strict.calls) == 1
+            assert strict.calls[0]["messages"][1]["tool_calls"][0]["extra_content"] == sig
+
+    asyncio.run(run_unit())
+
+    # End-to-end: once rejected on step 2, step 3 omits extra_content up front (no second 400).
+    token = _issue_eval_token(server_url, diet="veg", allergens=[], budget=500)
+    signed_step1 = FakeCompletion(
+        choices=[
+            FakeChoice(
+                message=FakeMessage(
+                    tool_calls=[
+                        FakeToolCall(
+                            id="s1",
+                            function=FakeFunction(name="view_cart", arguments="{}"),
+                            extra_content=sig,
+                        )
+                    ]
+                )
+            )
+        ]
+    )
+    signed_step2 = FakeCompletion(
+        choices=[
+            FakeChoice(
+                message=FakeMessage(
+                    tool_calls=[
+                        FakeToolCall(
+                            id="s2",
+                            function=FakeFunction(name="view_cart", arguments="{}"),
+                            extra_content={"google": {"thought_signature": "sig-reject-2"}},
+                        )
+                    ]
+                )
+            )
+        ]
+    )
+    fake = FakeLLMClient([signed_step1, unknown_field_err, signed_step2, _text_reply("All good.")])
+    _install_fake_llm(monkeypatch, fake)
+
+    resp = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "Check cart"}]},
+        timeout=20,
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert any(e["type"] == "assistant" and e["text"] == "All good." for e in events)
+    assert len(fake.calls) == 4
+    # Call 1 (step 2 first try): included extra_content.
+    assert fake.calls[1]["messages"][2]["tool_calls"][0]["extra_content"] == sig
+    # Call 2 (step 2 retry): dropped extra_content.
+    assert "extra_content" not in fake.calls[2]["messages"][2]["tool_calls"][0]
+    # Call 3 (step 3): dropped extra_content up front for both tool-call messages.
+    s3_assistants = [m for m in fake.calls[3]["messages"] if m.get("role") == "assistant" and m.get("tool_calls")]
+    assert len(s3_assistants) == 2
+    for msg in s3_assistants:
+        assert "extra_content" not in msg["tool_calls"][0]
+
+    for secret in ("extra_content", "thought_signature", "sig-reject-1", "sig-reject-2"):
+        assert secret not in resp.text
+        assert secret not in caplog.text

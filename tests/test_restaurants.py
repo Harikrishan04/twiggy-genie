@@ -188,3 +188,54 @@ def test_diet_sql_rejects_unknown_diet():
     for unknown in ('vegan', 'unknown', ''):
         assert services._diet_sql(unknown) == 'FALSE'
     assert services._diet_sql('nonveg') == 'TRUE'
+
+
+def test_dish_name_filter_and_safety_rules(client, catalog, auth_database):
+    with psycopg.connect(auth_database) as conn:
+        conn.execute(
+            "INSERT INTO dishes VALUES ('near-prawn','near','Prawn Curry (Regular)','nonveg',false,3,'{shellfish}',350,12,4.5)"
+        )
+        conn.execute(
+            "INSERT INTO dishes VALUES ('near-dosa-veg','near','Masala Dosa','veg',false,2,'{}',180,4,4.4)"
+        )
+        conn.execute(
+            "INSERT INTO dishes VALUES ('near-dosa-jain','near','Rava Dosa','veg',true,1,'{}',160,11,4.6)"
+        )
+        conn.execute(
+            "INSERT INTO dishes VALUES ('near-pct','near','100% Pure Soup','veg',true,0,'{}',120,9,4.2)"
+        )
+
+    # Case-insensitive substring match for a non-allergic nonveg user.
+    nonveg_auth = bearer(eval_token(client, diet='nonveg', allergens=[]))
+    found = client.get('/api/restaurants', headers=nonveg_auth, params={'dish_name': '  prawn curry  '})
+    assert found.status_code == 200
+    assert [r['id'] for r in found.json()] == ['near']
+    assert [d['id'] for d in found.json()[0]['dishes']] == ['near-prawn']
+    assert found.json()[0]['eta_minutes'] == 12
+    assert 'description' not in found.text.lower()
+
+    # Allergen filter still blocks matching dishes.
+    shellfish_auth = bearer(eval_token(client, diet='nonveg', allergens=['shellfish']))
+    assert client.get('/api/restaurants', headers=shellfish_auth, params={'dish_name': 'prawn'}).json() == []
+
+    # Diet filter still blocks matching dishes; ETA uses quickest eligible matching dish.
+    veg_dosa = client.get('/api/restaurants', headers=nonveg_auth, params={'dish_name': 'DOSA'}).json()
+    assert [d['id'] for d in veg_dosa[0]['dishes']] == ['near-dosa-jain', 'near-dosa-veg']
+    assert veg_dosa[0]['eta_minutes'] == 4
+
+    jain_auth = bearer(eval_token(client, diet='jain', allergens=[]))
+    jain_dosa = client.get('/api/restaurants', headers=jain_auth, params={'dish_name': 'dosa'}).json()
+    assert [r['id'] for r in jain_dosa] == ['near']
+    assert [d['id'] for d in jain_dosa[0]['dishes']] == ['near-dosa-jain']
+    assert jain_dosa[0]['eta_minutes'] == 11
+
+    # LIKE wildcards and injection strings are escaped/bound safely.
+    pct = client.get('/api/restaurants', headers=nonveg_auth, params={'dish_name': '%'}).json()
+    assert [d['id'] for r in pct for d in r['dishes']] == ['near-pct']
+    assert client.get('/api/restaurants', headers=nonveg_auth, params={'dish_name': '_'}).json() == []
+    assert client.get('/api/restaurants', headers=nonveg_auth, params={'dish_name': '\\'}).json() == []
+    assert client.get('/api/restaurants', headers=nonveg_auth, params={'dish_name': "' OR true --"}).json() == []
+
+    # Invalid dish_name values are rejected.
+    for bad in ('', '   ', 'a\x00b', 'x' * 101):
+        assert client.get('/api/restaurants', headers=nonveg_auth, params={'dish_name': bad}).status_code == 422

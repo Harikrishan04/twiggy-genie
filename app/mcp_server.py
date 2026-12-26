@@ -120,6 +120,14 @@ def build_mcp_server() -> MCPServer:
             str | None,
             Field(min_length=1, max_length=100, description="Optional cuisine filter (case-insensitive exact match)."),
         ] = None,
+        dish_name: Annotated[
+            str | None,
+            Field(
+                min_length=1,
+                max_length=100,
+                description="Optional dish name filter (case-insensitive substring match).",
+            ),
+        ] = None,
         veg: Annotated[
             bool | None,
             Field(description="Set true for only vegetarian dishes, false for only egg/non-veg dishes."),
@@ -153,6 +161,7 @@ def build_mcp_server() -> MCPServer:
         filters = _run_service(
             services.RestaurantSearch,
             cuisine=cuisine,
+            dish_name=dish_name,
             veg=veg,
             max_price=max_price,
             min_spice=min_spice,

@@ -161,6 +161,9 @@ def test_list_tools_and_schemas(server_url: str, mcp_catalog: None) -> None:
             assert "acknowledge_high_value" in preview_props
             assert "acknowledge_over_budget" in preview_props
 
+            search_props = by_name["search_restaurants"].input_schema.get("properties", {})
+            assert "dish_name" in search_props
+
     asyncio.run(run())
 
 
@@ -554,5 +557,40 @@ def test_injected_restaurants_leak_no_description_text(
                         assert "description" not in blob.lower()
                         for snippet in injected_snippets:
                             assert snippet not in blob
+
+    asyncio.run(run())
+
+
+def test_search_restaurants_dish_name_keeps_diet_and_allergen_filtering(
+    server_url: str,
+    mcp_catalog: None,
+) -> None:
+    nonveg_token = _issue_eval_token(server_url, diet="nonveg", allergens=[])
+    jain_token = _issue_eval_token(server_url, diet="jain", allergens=[])
+    dairy_allergy_token = _issue_eval_token(server_url, diet="nonveg", allergens=["dairy"])
+
+    async def run() -> None:
+        async with Client(f"{server_url}/mcp", auth=BearerAuth(nonveg_token)) as client:
+            found = _result_json(await client.call_tool("search_restaurants", {"dish_name": "FEAST"}))
+            assert [r["id"] for r in found["restaurants"]] == ["r1"]
+            assert [d["id"] for d in found["restaurants"][0]["dishes"]] == ["r1-big"]
+
+            assert _result_json(await client.call_tool("search_restaurants", {"dish_name": "%"}))["restaurants"] == []
+            assert _result_json(await client.call_tool("search_restaurants", {"dish_name": "_"}))["restaurants"] == []
+
+            blank = await client.call_tool("search_restaurants", {"dish_name": "   "})
+            assert blank.is_error is True
+
+        async with Client(f"{server_url}/mcp", auth=BearerAuth(jain_token)) as client:
+            assert _result_json(await client.call_tool("search_restaurants", {"dish_name": "meat"}))["restaurants"] == []
+            jain_veg = _result_json(await client.call_tool("search_restaurants", {"dish_name": "veg dish"}))
+            # r1-veg ("veg dish", jain_friendly=False) is excluded; r2-veg ("other veg dish", jain_friendly=True) is allowed.
+            assert [r["id"] for r in jain_veg["restaurants"]] == ["r2"]
+            assert [d["id"] for r in jain_veg["restaurants"] for d in r["dishes"]] == ["r2-veg"]
+            jain_ok = _result_json(await client.call_tool("search_restaurants", {"dish_name": "jain"}))
+            assert [d["id"] for r in jain_ok["restaurants"] for d in r["dishes"]] == ["r1-jain"]
+
+        async with Client(f"{server_url}/mcp", auth=BearerAuth(dairy_allergy_token)) as client:
+            assert _result_json(await client.call_tool("search_restaurants", {"dish_name": "dairy"}))["restaurants"] == []
 
     asyncio.run(run())

@@ -283,6 +283,7 @@ MAX_MENU_DISHES = 100
 
 class RestaurantSearch(InputModel):
     cuisine: str | None = Field(default=None, min_length=1, max_length=100)
+    dish_name: str | None = Field(default=None, min_length=1, max_length=100)
     veg: bool | None = None
     max_price: int | None = Field(default=None, ge=0)
     min_spice: int | None = Field(default=None, ge=0, le=5)
@@ -290,6 +291,18 @@ class RestaurantSearch(InputModel):
     min_rating: float | None = Field(default=None, ge=0, le=5)
     max_eta: int | None = Field(default=None, ge=0)
     limit: int = Field(default=20, ge=1, le=MAX_SEARCH_RESULTS)
+
+    @field_validator("dish_name")
+    @classmethod
+    def valid_dish_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("dish_name cannot contain NUL bytes")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("dish_name cannot be blank")
+        return cleaned
 
 
 class Dish(BaseModel):
@@ -348,6 +361,10 @@ RESTAURANT_COLUMNS = "id, name, city, cuisine, lat, lng, rating, is_open, price_
 DISH_COLUMNS = "d.id, d.name, d.veg_type, d.jain_friendly, d.spice_level, d.allergens, d.price, d.prep_minutes, d.rating"
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _menu_dishes(
     conn: psycopg.Connection, restaurant_id: str, profile: Profile,
     filters: RestaurantSearch,
@@ -356,6 +373,9 @@ def _menu_dishes(
     clauses = ["d.restaurant_id = %s", _diet_sql(profile.diet),
                "NOT (d.allergens && %s::text[])"]
     params: list = [restaurant_id, allergens]
+    if filters.dish_name is not None:
+        clauses.append(r"d.name ILIKE %s ESCAPE '\'")
+        params.append(f"%{_escape_like(filters.dish_name)}%")
     if filters.veg is True:
         clauses.append("d.veg_type = 'veg'")
     elif filters.veg is False:
