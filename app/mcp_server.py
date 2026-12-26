@@ -28,8 +28,9 @@ _PLACEHOLDER_ISSUER_URL = AnyHttpUrl("http://localhost")
 SERVER_INSTRUCTIONS = (
     "Twiggy Genie food-ordering tools. Every call is scoped to the authenticated bearer token user. "
     "add_to_cart SETS a dish's quantity (pass 0 to remove it). "
-    "Orders above 2000 rupees require preview_order(acknowledge_high_value=true) to issue a confirmation_id "
-    "before place_order can run."
+    "Orders exceeding the user's default_budget require preview_order(acknowledge_over_budget=true) "
+    "and orders above 2000 rupees require preview_order(acknowledge_high_value=true) to issue a "
+    "confirmation_id before place_order can run; both rules apply when both limits are exceeded."
 )
 
 
@@ -209,8 +210,12 @@ def build_mcp_server() -> MCPServer:
         description=(
             "Re-validate the authenticated user's cart (open status, diet, allergens, prices) and preview the order "
             "with ETA and total. Returns a 5-minute confirmation_id bound to the current cart. "
-            "Above 2000 rupees, the first call returns requires_reconfirm=true with confirmation_id=null; "
-            "call preview_order again with acknowledge_high_value=true to receive a confirmation_id."
+            "If total exceeds the user's default_budget, returns over_budget=true with confirmation_id=null; "
+            "call preview_order again with acknowledge_over_budget=true. "
+            "Above 2000 rupees, returns requires_reconfirm=true with confirmation_id=null; "
+            "call preview_order again with acknowledge_high_value=true. "
+            "Both rules apply independently; when both limits are exceeded, both flags must be true "
+            "to receive a confirmation_id."
         ),
         structured_output=True,
     )
@@ -222,9 +227,20 @@ def build_mcp_server() -> MCPServer:
                 description="Set to true when the cart total exceeds 2000 rupees to obtain a confirmation_id.",
             ),
         ] = False,
+        acknowledge_over_budget: Annotated[
+            bool,
+            Field(
+                strict=True,
+                description="Set to true when the cart total exceeds the user's default_budget to obtain a confirmation_id.",
+            ),
+        ] = False,
     ) -> services.OrderPreview:
         user_id = _current_user_id()
-        options = _run_service(services.PreviewOrderInput, acknowledge_high_value=acknowledge_high_value)
+        options = _run_service(
+            services.PreviewOrderInput,
+            acknowledge_high_value=acknowledge_high_value,
+            acknowledge_over_budget=acknowledge_over_budget,
+        )
         return _run_service(services.preview_order, user_id, options)
 
     @server.tool(

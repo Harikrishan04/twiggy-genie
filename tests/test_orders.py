@@ -64,15 +64,20 @@ def _add(client: TestClient, headers: dict[str, str], dish_id: str, quantity: in
 
 
 def _preview(
-    client: TestClient, headers: dict[str, str], *, acknowledge_high_value: bool | None = None,
+    client: TestClient,
+    headers: dict[str, str],
+    *,
+    acknowledge_high_value: bool | None = None,
+    acknowledge_over_budget: bool | None = None,
 ):
-    if acknowledge_high_value is None:
+    payload: dict[str, bool] = {}
+    if acknowledge_high_value is not None:
+        payload["acknowledge_high_value"] = acknowledge_high_value
+    if acknowledge_over_budget is not None:
+        payload["acknowledge_over_budget"] = acknowledge_over_budget
+    if not payload:
         return client.post("/api/orders/preview", headers=headers)
-    return client.post(
-        "/api/orders/preview",
-        headers=headers,
-        json={"acknowledge_high_value": acknowledge_high_value},
-    )
+    return client.post("/api/orders/preview", headers=headers, json=payload)
 
 
 def _place(client: TestClient, headers: dict[str, str], confirmation_id: str):
@@ -114,18 +119,31 @@ def test_preview_returns_summary_eta_budget_and_5min_confirmation(
     _add(client, headers, "far-fast", 1)
     _add(client, headers, "far-slow", 1)
 
-    response = _preview(client, headers)
+    unacked = _preview(client, headers)
+    assert unacked.status_code == 200
+    assert "description" not in unacked.text.lower()
+    assert "INJECTED SECRET" not in unacked.text
+    unacked_body = unacked.json()
+    expected_eta = 25 + round(6371.0 * math.pi / 180.0 * 0.1 * 4.0)
+    assert unacked_body["restaurant_id"] == "far"
+    assert unacked_body["items"] == [
+        {"dish_id": "far-fast", "name": "fast dish", "unit_price": 100, "quantity": 1, "line_total": 100},
+        {"dish_id": "far-slow", "name": "slow dish", "unit_price": 120, "quantity": 1, "line_total": 120},
+    ]
+    assert unacked_body["total"] == 220
+    assert unacked_body["eta_minutes"] == expected_eta
+    assert unacked_body["over_budget"] is True
+    assert unacked_body["requires_reconfirm"] is False
+    assert unacked_body["confirmation_id"] is None
+    assert unacked_body["expires_at"] is None
+    assert _confirmation_count(auth_database) == 0
+
+    response = _preview(client, headers, acknowledge_over_budget=True)
     assert response.status_code == 200
     assert "description" not in response.text.lower()
     assert "INJECTED SECRET" not in response.text
 
     body = response.json()
-    expected_eta = 25 + round(6371.0 * math.pi / 180.0 * 0.1 * 4.0)
-    assert body["restaurant_id"] == "far"
-    assert body["items"] == [
-        {"dish_id": "far-fast", "name": "fast dish", "unit_price": 100, "quantity": 1, "line_total": 100},
-        {"dish_id": "far-slow", "name": "slow dish", "unit_price": 120, "quantity": 1, "line_total": 120},
-    ]
     assert body["total"] == 220
     assert body["eta_minutes"] == expected_eta
     assert body["over_budget"] is True
@@ -146,9 +164,11 @@ def test_preview_returns_summary_eta_budget_and_5min_confirmation(
     assert total == 220
     assert requires_reconfirm is False
 
-    # Clearing budget disables over_budget.
+    # Clearing budget disables over_budget and removes the budget acknowledgement requirement.
     assert client.patch("/api/profile", headers=headers, json={"default_budget": None}).status_code == 200
-    assert _preview(client, headers).json()["over_budget"] is False
+    cleared = _preview(client, headers).json()
+    assert cleared["over_budget"] is False
+    assert cleared["confirmation_id"] is not None
 
 
 def test_preview_empty_cart_fails_without_confirmation(
@@ -192,6 +212,101 @@ def test_high_value_boundary_requires_acknowledgement(
     assert _confirmation_count(auth_database) == 2
 
     placed = _place(client, headers, acked_body["confirmation_id"])
+    assert placed.status_code == 201
+    assert placed.json()["total"] == 2001
+
+
+def test_budget_guard_under_equal_over_and_both_limits(
+    client: TestClient, order_catalog: None, auth_database: str,
+) -> None:
+    # Under budget
+    headers = _auth(client, budget=200)
+    _add(client, headers, "r1-veg", 1)  # total = 150
+    under = _preview(client, headers)
+    assert under.status_code == 200
+    under_body = under.json()
+    assert under_body["total"] == 150
+    assert under_body["over_budget"] is False
+    assert under_body["requires_reconfirm"] is False
+    assert under_body["confirmation_id"] is not None
+    assert under_body["expires_at"] is not None
+    assert _confirmation_count(auth_database) == 1
+
+    # Equal to budget
+    _add(client, headers, "r1-veg", 0)
+    _add(client, headers, "r1-200", 1)  # total = 200
+    equal = _preview(client, headers)
+    assert equal.status_code == 200
+    equal_body = equal.json()
+    assert equal_body["total"] == 200
+    assert equal_body["over_budget"] is False
+    assert equal_body["requires_reconfirm"] is False
+    assert equal_body["confirmation_id"] is not None
+    assert equal_body["expires_at"] is not None
+    assert _confirmation_count(auth_database) == 2
+
+    # Over budget only (<= 2000)
+    _add(client, headers, "r1-re", 1)  # total = 201
+    for kwargs in ({}, {"acknowledge_high_value": True}):
+        blocked = _preview(client, headers, **kwargs)
+        assert blocked.status_code == 200
+        blocked_body = blocked.json()
+        assert blocked_body["total"] == 201
+        assert blocked_body["over_budget"] is True
+        assert blocked_body["requires_reconfirm"] is False
+        assert blocked_body["confirmation_id"] is None
+        assert blocked_body["expires_at"] is None
+        assert _confirmation_count(auth_database) == 2
+
+    over_acked = _preview(client, headers, acknowledge_over_budget=True)
+    assert over_acked.status_code == 200
+    over_acked_body = over_acked.json()
+    assert over_acked_body["over_budget"] is True
+    assert over_acked_body["requires_reconfirm"] is False
+    assert over_acked_body["confirmation_id"] is not None
+    assert over_acked_body["expires_at"] is not None
+    assert _confirmation_count(auth_database) == 3
+
+    # Over both default_budget and 2000
+    _add(client, headers, "r1-200", 10)  # total = 2001 (with r1-re qty 1)
+    for kwargs in (
+        {},
+        {"acknowledge_over_budget": True},
+        {"acknowledge_high_value": True},
+    ):
+        blocked = _preview(client, headers, **kwargs)
+        assert blocked.status_code == 200
+        blocked_body = blocked.json()
+        assert blocked_body["total"] == 2001
+        assert blocked_body["over_budget"] is True
+        assert blocked_body["requires_reconfirm"] is True
+        assert blocked_body["confirmation_id"] is None
+        assert blocked_body["expires_at"] is None
+        assert _confirmation_count(auth_database) == 3
+
+    both_acked = _preview(
+        client,
+        headers,
+        acknowledge_high_value=True,
+        acknowledge_over_budget=True,
+    )
+    assert both_acked.status_code == 200
+    both_acked_body = both_acked.json()
+    assert both_acked_body["total"] == 2001
+    assert both_acked_body["over_budget"] is True
+    assert both_acked_body["requires_reconfirm"] is True
+    assert both_acked_body["confirmation_id"] is not None
+    assert both_acked_body["expires_at"] is not None
+    assert _confirmation_count(auth_database) == 4
+
+    with psycopg.connect(auth_database) as conn:
+        requires_reconfirm = conn.execute(
+            "SELECT requires_reconfirm FROM order_confirmations WHERE id = %s",
+            (both_acked_body["confirmation_id"],),
+        ).fetchone()[0]
+    assert requires_reconfirm is True
+
+    placed = _place(client, headers, both_acked_body["confirmation_id"])
     assert placed.status_code == 201
     assert placed.json()["total"] == 2001
 
@@ -312,7 +427,7 @@ def test_cart_or_price_change_after_preview_fails_and_rolls_back(
 
     # Offsetting price changes keeping total identical still fail
     _add(client, headers, "r1-jain", 2)  # 2*200 + 2*100 = 600
-    cid = _preview(client, headers).json()["confirmation_id"]
+    cid = client.post("/api/orders/preview", headers=headers, json={"acknowledge_over_budget": True}).json()["confirmation_id"]
     with psycopg.connect(auth_database) as conn:
         conn.execute("UPDATE dishes SET price = 250 WHERE id = 'r1-veg'")
         conn.execute("UPDATE dishes SET price = 50 WHERE id = 'r1-jain'")
@@ -477,6 +592,8 @@ def test_order_endpoints_require_auth_and_reject_invalid_inputs(
     for bad in (
         {"acknowledge_high_value": "true"},
         {"acknowledge_high_value": 1},
+        {"acknowledge_over_budget": "true"},
+        {"acknowledge_over_budget": 1},
         {"user_id": fake_id},
     ):
         assert client.post("/api/orders/preview", headers=headers, json=bad).status_code == 422

@@ -610,6 +610,7 @@ OrderStatus = Literal[
 
 class PreviewOrderInput(InputModel):
     acknowledge_high_value: bool = Field(default=False, strict=True)
+    acknowledge_over_budget: bool = Field(default=False, strict=True)
 
 
 class PlaceOrderInput(InputModel):
@@ -725,9 +726,12 @@ def preview_order(
         over_budget = profile.default_budget is not None and total > profile.default_budget
         requires_reconfirm = total > HIGH_VALUE_THRESHOLD
 
+        needs_high_value_ack = requires_reconfirm and not opts.acknowledge_high_value
+        needs_budget_ack = over_budget and not opts.acknowledge_over_budget
+
         confirmation_id: UUID | None = None
         expires_at: datetime | None = None
-        if not requires_reconfirm or opts.acknowledge_high_value:
+        if not needs_high_value_ack and not needs_budget_ack:
             row = conn.execute(
                 """INSERT INTO order_confirmations
                    (user_id, cart_hash, total, requires_reconfirm, expires_at)

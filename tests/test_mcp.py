@@ -155,6 +155,11 @@ def test_list_tools_and_schemas(server_url: str, mcp_catalog: None) -> None:
             preview_desc = by_name["preview_order"].description.lower()
             assert "2000" in preview_desc
             assert "acknowledge_high_value" in preview_desc
+            assert "default_budget" in preview_desc
+            assert "acknowledge_over_budget" in preview_desc
+            preview_props = by_name["preview_order"].input_schema.get("properties", {})
+            assert "acknowledge_high_value" in preview_props
+            assert "acknowledge_over_budget" in preview_props
 
     asyncio.run(run())
 
@@ -283,7 +288,7 @@ def test_full_order_flow_high_value_and_errors(
             assert _error_text(await client.call_tool("add_to_cart", {"dish_id": "r1-veg", "quantity": -1}))
             assert _error_text(await client.call_tool("add_to_cart", {"dish_id": "r1-veg", "quantity": 51}))
 
-            # High-value (> 2000) order requires acknowledge_high_value=true.
+            # Over both default_budget (500) and high-value (> 2000) requires BOTH flags.
             cart = _result_json(await client.call_tool("add_to_cart", {"dish_id": "r1-big", "quantity": 2}))
             assert cart["total"] == 2400
             assert cart["over_budget"] is True
@@ -292,13 +297,23 @@ def test_full_order_flow_high_value_and_errors(
             viewed = _result_json(await client.call_tool("view_cart", {}))
             assert viewed == cart
 
-            first_preview = _result_json(await client.call_tool("preview_order", {}))
-            assert first_preview["requires_reconfirm"] is True
-            assert first_preview["confirmation_id"] is None
+            for flags in (
+                {},
+                {"acknowledge_high_value": True},
+                {"acknowledge_over_budget": True},
+            ):
+                blocked = _result_json(await client.call_tool("preview_order", flags))
+                assert blocked["over_budget"] is True
+                assert blocked["requires_reconfirm"] is True
+                assert blocked["confirmation_id"] is None
 
             acked_preview = _result_json(
-                await client.call_tool("preview_order", {"acknowledge_high_value": True})
+                await client.call_tool(
+                    "preview_order",
+                    {"acknowledge_high_value": True, "acknowledge_over_budget": True},
+                )
             )
+            assert acked_preview["over_budget"] is True
             assert acked_preview["requires_reconfirm"] is True
             confirmation_id = acked_preview["confirmation_id"]
             assert confirmation_id is not None

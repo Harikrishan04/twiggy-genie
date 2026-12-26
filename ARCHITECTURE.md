@@ -20,9 +20,14 @@ External assistants ------MCP-----> /mcp
    the Confirm button (or an exact "yes") and only then calls the tool. Above 2000 rupees it
    asks a second time.
 
-External MCP clients: above 2000, the first `preview_order` returns no id; the client must call
-again with `acknowledge_high_value=true`. The server cannot verify that a human agreed there;
-that rests on the client's tool approval. Say this openly.
+REST and external MCP clients: two independent acknowledgement rules guard `preview_order`:
+- If `total` exceeds the user's `default_budget` (`over_budget=true`), `preview_order` returns
+  no confirmation id unless `acknowledge_over_budget=true`.
+- If `total` exceeds 2000 rupees (`requires_reconfirm=true`), `preview_order` returns no
+  confirmation id unless `acknowledge_high_value=true`.
+Both rules apply; when both limits are exceeded, both flags must be `true` before a confirmation
+id is minted. The server cannot verify that a human agreed there; that rests on the client's tool
+approval. Say this openly.
 
 ## Injected restaurant text
 MCP tools do not return `description` at all, so the model never reads it.
