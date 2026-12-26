@@ -69,6 +69,6 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
   Streaming trace (G1) and preference memory (G2) are the cheapest bonus
   points relative to effort; live tracking (G3) next if time allows.
   Status: the tool-call trace from G1 is built; replies are not streamed token
-  by token. G2 and G3 are not built.
+  by token. G2 and G3 are built.
 
 Dependencies are the `(needs ...)` notes above. T11 also needs T10.
