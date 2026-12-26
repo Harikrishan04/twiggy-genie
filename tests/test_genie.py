@@ -832,8 +832,8 @@ def test_price_and_spice_limits_remembered_and_enforced(
     assert calls["c3"]["arguments"]["min_spice"] == 3
     assert {d["id"] for d in results["c3"]["result"]["dishes"]} == {"r1-veg", "r1-egg"}
 
-    # Step 4 omitted both -> enforces the newer max_price=500 and remembered min_spice=3.
-    assert calls["c4"]["arguments"]["max_price"] == 500
+    # Step 4 omitted both -> enforces the user's max_price=300 and min_spice=3, not the model's 500.
+    assert calls["c4"]["arguments"]["max_price"] == 300
     assert calls["c4"]["arguments"]["min_spice"] == 3
 
     # User message extraction: newer user limit replaces older one.

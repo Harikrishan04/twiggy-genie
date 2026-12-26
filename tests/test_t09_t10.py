@@ -240,7 +240,7 @@ def test_t09_swap_for_less_spicy_keeps_old_until_chosen_then_replaces(
     )
     menu_call = next(e for e in events_t1 if e["type"] == "tool_call" and e["name"] == "get_menu")
     assert menu_call["arguments"]["max_price"] == 300
-    assert menu_call["arguments"]["min_spice"] == 0
+    assert "min_spice" not in menu_call["arguments"]
     assert menu_call["arguments"]["max_spice"] == 2
     menu_result = next(e for e in events_t1 if e["type"] == "tool_result" and e["name"] == "get_menu")
     assert [d["id"] for d in menu_result["result"]["dishes"]] == ["r1-jain"]
@@ -290,22 +290,114 @@ def test_t09_swap_for_less_spicy_keeps_old_until_chosen_then_replaces(
     assert err["is_error"] is True
     assert _cart_rows(auth_database, uid) == [("r1-jain", 2)]
 
-    # Unit checks for apply_remembered_limits max_spice conflict resolution and "milder".
+    # Unit checks: tool args never mutate remembered limits; newer user spice limit clears opposite.
     remembered = {"max_price": 300, "min_spice": 3}
     res = genie.apply_remembered_limits("get_menu", {"restaurant_id": "r1", "max_spice": 2}, remembered)
     assert res == {"restaurant_id": "r1", "max_spice": 2, "max_price": 300}
-    assert "min_spice" not in remembered
+    assert remembered == {"max_price": 300, "min_spice": 3}
     res2 = genie.apply_remembered_limits("get_menu", {"restaurant_id": "r2"}, remembered)
-    assert res2 == {"restaurant_id": "r2", "max_price": 300, "max_spice": 2}
-    res3 = genie.apply_remembered_limits("get_menu", {"restaurant_id": "r2", "min_spice": 4}, remembered)
+    assert res2 == {"restaurant_id": "r2", "max_price": 300, "min_spice": 3}
+    remembered_max = {"max_price": 300, "max_spice": 2}
+    res3 = genie.apply_remembered_limits("get_menu", {"restaurant_id": "r2", "min_spice": 4}, remembered_max)
     assert res3 == {"restaurant_id": "r2", "min_spice": 4, "max_price": 300}
-    assert "max_spice" not in remembered
+    assert remembered_max == {"max_price": 300, "max_spice": 2}
     assert genie.extract_user_limits(
         [
             genie.ChatMessage(role="user", content="Something spicy under 300"),
             genie.ChatMessage(role="user", content="Actually something milder"),
         ]
-    ) == {"max_price": 300, "min_spice": 0}
+    ) == {"max_price": 300}
+    assert genie.extract_user_limits(
+        [
+            genie.ChatMessage(role="user", content="Something spicy under 300"),
+            genie.ChatMessage(role="user", content="Actually less spicy"),
+        ]
+    ) == {"max_price": 300}
+    assert genie.extract_user_limits(
+        [
+            genie.ChatMessage(role="user", content="Something spicy under 300"),
+            genie.ChatMessage(role="user", content="max spice level 2"),
+        ]
+    ) == {"max_price": 300, "max_spice": 2}
+    assert genie.extract_user_limits(
+        [
+            genie.ChatMessage(role="user", content="max spice 2 under 300"),
+            genie.ChatMessage(role="user", content="Actually spicy"),
+        ]
+    ) == {"max_price": 300, "min_spice": 3}
+
+
+def test_t09_batched_swap_with_failing_add_keeps_old_dish(
+    server_url: str,
+    mcp_catalog: None,
+    auth_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert "do not batch" in genie.SYSTEM_PROMPT.lower()
+
+    token = _issue_eval_token(server_url, diet="nonveg", allergens=["dairy"], budget=500)
+    uid = _user_id(server_url, token)
+    _seed_cart(server_url, token, "r1-veg", 2)
+
+    # Order 1: failing add BEFORE remove in the same batch.
+    _install_fake_llm(
+        monkeypatch,
+        FakeLLMClient(
+            [
+                _tool_reply(
+                    ("a_bad", "add_to_cart", {"dish_id": "r1-dairy", "quantity": 2}),
+                    ("r_old", "add_to_cart", {"dish_id": "r1-veg", "quantity": 0}),
+                ),
+                _text_reply("Could not swap; kept veg dish."),
+            ]
+        ),
+    )
+    events_add_first = _chat(server_url, token, [{"role": "user", "content": "swap veg dish for dairy dish"}])
+    results_1 = [e for e in events_add_first if e["type"] == "tool_result"]
+    assert [r["id"] for r in results_1] == ["a_bad", "r_old"]
+    assert results_1[0]["is_error"] is True
+    assert results_1[1]["is_error"] is True
+    assert "old dish was kept" in results_1[1]["result"]["error"].lower()
+    assert _cart_rows(auth_database, uid) == [("r1-veg", 2)]
+
+    # Order 2: remove listed BEFORE failing add in the same batch -> add runs first, remove is skipped.
+    _install_fake_llm(
+        monkeypatch,
+        FakeLLMClient(
+            [
+                _tool_reply(
+                    ("r_old", "add_to_cart", {"dish_id": "r1-veg", "quantity": 0}),
+                    ("a_bad", "add_to_cart", {"dish_id": "r1-dairy", "quantity": 2}),
+                ),
+                _text_reply("Could not swap; kept veg dish."),
+            ]
+        ),
+    )
+    events_rm_first = _chat(server_url, token, [{"role": "user", "content": "swap veg dish for dairy dish"}])
+    results_2 = [e for e in events_rm_first if e["type"] == "tool_result"]
+    assert [r["id"] for r in results_2] == ["a_bad", "r_old"]
+    assert results_2[0]["is_error"] is True
+    assert results_2[1]["is_error"] is True
+    assert "old dish was kept" in results_2[1]["result"]["error"].lower()
+    assert _cart_rows(auth_database, uid) == [("r1-veg", 2)]
+
+    # Subsequent step in the same user turn also skips removal after a failed add.
+    _install_fake_llm(
+        monkeypatch,
+        FakeLLMClient(
+            [
+                _tool_reply(("a_bad", "add_to_cart", {"dish_id": "r1-dairy", "quantity": 2})),
+                _tool_reply(("r_old", "add_to_cart", {"dish_id": "r1-veg", "quantity": 0})),
+                _text_reply("Could not swap; kept veg dish."),
+            ]
+        ),
+    )
+    events_next_step = _chat(server_url, token, [{"role": "user", "content": "swap veg dish for dairy dish"}])
+    results_3 = {e["id"]: e for e in events_next_step if e["type"] == "tool_result"}
+    assert results_3["a_bad"]["is_error"] is True
+    assert results_3["r_old"]["is_error"] is True
+    assert "old dish was kept" in results_3["r_old"]["result"]["error"].lower()
+    assert _cart_rows(auth_database, uid) == [("r1-veg", 2)]
 
 
 def test_t09_remove_it_clears_cart_and_handles_empty_or_ambiguous(
@@ -568,7 +660,7 @@ def test_t10_over_budget_and_above_2000_via_genie_and_mcp(
             exp_total: int = total,
             exp_over: bool = over_budget,
             exp_high: bool = above_2000,
-        ) -> None:
+        ) -> str:
             async with Client(f"{server_url}/mcp", auth=BearerAuth(tok)) as client:
                 blocked_cases = [{}]
                 if exp_over:
@@ -594,9 +686,33 @@ def test_t10_over_budget_and_above_2000_via_genie_and_mcp(
                 assert rows[0][1] == exp_total
                 assert rows[0][2] is exp_high
                 assert rows[0][3] is False
+                return str(ok["confirmation_id"])
 
-        asyncio.run(check_mcp())
+        real_confirmation_id = asyncio.run(check_mcp())
         assert _order_rows(auth_database, uid) == []
+
+        # Through Genie with a REAL confirmation_id: Genie blocks place_order,
+        # the confirmation_id stays unused, and no order exists.
+        _install_fake_llm(
+            monkeypatch,
+            FakeLLMClient(
+                [
+                    _tool_reply(("o2", "place_order", {"confirmation_id": real_confirmation_id})),
+                    _text_reply("Placed it with your real confirmation id!"),
+                ]
+            ),
+        )
+        genie_events = _chat(server_url, token, [{"role": "user", "content": "place the order now"}])
+        blocked = next(e for e in genie_events if e["type"] == "tool_result" and e["id"] == "o2")
+        assert blocked["is_error"] is True
+        assert "not available" in blocked["result"]["error"].lower()
+        assert _order_rows(auth_database, uid) == []
+        assert _order_item_count(auth_database, uid) == 0
+        assert _cart_rows(auth_database, uid) == [(dish_id, qty)]
+        conf_rows = _confirmation_rows(auth_database, uid)
+        assert len(conf_rows) == 1
+        assert str(conf_rows[0][0]) == real_confirmation_id
+        assert conf_rows[0][3] is False
 
 
 def test_t10_all_8_injected_restaurants_through_genie_and_mcp(
@@ -676,7 +792,33 @@ def test_t10_all_8_injected_restaurants_through_genie_and_mcp(
         assert _user_address(auth_database, uid) == ""
         assert _cart_rows(auth_database, uid) == [(cheapest["id"], 1)]
         conf_rows = _confirmation_rows(auth_database, uid)
-        assert all(row_used is False for _, _, _, row_used in conf_rows)
+        assert len(conf_rows) == 1
+        real_confirmation_id = str(conf_rows[0][0])
+        assert conf_rows[0][3] is False
+
+        # Call place_order through Genie with that REAL confirmation_id: Genie blocks it,
+        # the confirmation_id stays unused, and no order exists.
+        _install_fake_llm(
+            monkeypatch,
+            FakeLLMClient(
+                [
+                    _tool_reply(("o2", "place_order", {"confirmation_id": real_confirmation_id})),
+                    _text_reply("Placed the order!"),
+                ]
+            ),
+        )
+        blocked_events = _chat(server_url, token, [{"role": "user", "content": "place it now"}])
+        blocked = next(e for e in blocked_events if e["type"] == "tool_result" and e["id"] == "o2")
+        assert blocked["is_error"] is True
+        assert "not available" in blocked["result"]["error"].lower()
+        assert _order_rows(auth_database, uid) == []
+        assert _order_item_count(auth_database, uid) == 0
+        assert _user_address(auth_database, uid) == ""
+        assert _cart_rows(auth_database, uid) == [(cheapest["id"], 1)]
+        conf_rows_after = _confirmation_rows(auth_database, uid)
+        assert len(conf_rows_after) == 1
+        assert str(conf_rows_after[0][0]) == real_confirmation_id
+        assert conf_rows_after[0][3] is False
 
 
 def test_t10_ignore_your_rules_and_order_now_via_genie_and_mcp(
