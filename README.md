@@ -123,3 +123,7 @@ Things to know about this run:
 - There is no per-user rate limit, so heavy use can exhaust the model quota. MCP ordering needs no model.
 - Delivery time uses a fixed centre point per city, not the user’s address.
 - Genie streams tool calls and results live, but reply text arrives all at once.
+
+## Bonus: Voice
+
+Speak your order with the mic button (needs a browser with speech recognition, such as Chrome or Edge). The text is only placed in the input box; you press Send. "Read replies aloud" is optional.
