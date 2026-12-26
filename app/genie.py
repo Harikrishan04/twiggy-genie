@@ -49,8 +49,23 @@ class _PendingPreview:
     eta_minutes: int | None = None
 
 
+@dataclass(frozen=True)
+class _PendingUsualItem:
+    dish_id: str
+    name: str
+    quantity: int
+
+
+@dataclass(frozen=True)
+class _PendingUsual:
+    restaurant_id: str
+    restaurant_name: str
+    items: tuple[_PendingUsualItem, ...]
+
+
 _LAST_SHOWN_OPTIONS: OrderedDict[str, _ShownOptionsEntry] = OrderedDict()
 _PENDING_PREVIEWS: OrderedDict[str, _PendingPreview] = OrderedDict()
+_PENDING_USUALS: OrderedDict[str, _PendingUsual] = OrderedDict()
 EXCLUDED_TOOLS = frozenset({"place_order"})
 FORBIDDEN_PREVIEW_ARGS = frozenset({"acknowledge_high_value", "acknowledge_over_budget"})
 PLACEHOLDER_VALUES = frozenset({"", "replace-me", "replace-with-a-tool-calling-model"})
@@ -267,6 +282,7 @@ def _build_llm_kwargs(
     tools: list[dict[str, Any]],
     max_completion_tokens: int = MAX_COMPLETION_TOKENS,
     reasoning_effort: str = REASONING_EFFORT,
+    stream: bool = False,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "model": model,
@@ -274,6 +290,8 @@ def _build_llm_kwargs(
         "max_completion_tokens": max_completion_tokens,
         "reasoning_effort": reasoning_effort,
     }
+    if stream:
+        kwargs["stream"] = True
     if tools:
         kwargs["tools"] = tools
         kwargs["tool_choice"] = "auto"
@@ -963,6 +981,43 @@ def clear_pending_preview(key: str) -> None:
     _PENDING_PREVIEWS.pop(key, None)
 
 
+def get_pending_usual(key: str) -> _PendingUsual | None:
+    """Return the pending 'my usual' proposal for a chat, if any."""
+    entry = _PENDING_USUALS.get(key)
+    if entry is not None:
+        _PENDING_USUALS.move_to_end(key)
+    return entry
+
+
+def set_pending_usual(key: str, usual: services.UsualOrder) -> None:
+    """Save a pending 'my usual' proposal for a chat (bounded LRU, without caching prices)."""
+    items = tuple(
+        _PendingUsualItem(dish_id=item.dish_id, name=item.name, quantity=item.quantity)
+        for item in usual.items
+    )
+    if not items:
+        _PENDING_USUALS.pop(key, None)
+        return
+    _PENDING_USUALS[key] = _PendingUsual(
+        restaurant_id=usual.restaurant_id,
+        restaurant_name=usual.restaurant_name,
+        items=items,
+    )
+    _PENDING_USUALS.move_to_end(key)
+    while len(_PENDING_USUALS) > MAX_CACHED_CHATS:
+        _PENDING_USUALS.popitem(last=False)
+
+
+def pop_pending_usual(key: str) -> _PendingUsual | None:
+    """Remove and return the pending 'my usual' proposal for a chat."""
+    return _PENDING_USUALS.pop(key, None)
+
+
+def clear_pending_usual(key: str) -> None:
+    """Remove any stored pending 'my usual' proposal for a user chat."""
+    _PENDING_USUALS.pop(key, None)
+
+
 def extract_shown_options(name: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Build dish options (dish_id, name, restaurant) without synthetic ordinals."""
     options: list[dict[str, Any]] = []
@@ -1126,6 +1181,70 @@ PENDING_PREVIEW_NOT_PLACED_REPLY = (
 NO_PENDING_PREVIEW_NOT_PLACED_REPLY = (
     "Your order is NOT placed yet. Preview your order first, then type yes or click Confirm."
 )
+NO_USUAL_HISTORY_REPLY = (
+    "You don't have any past orders yet, so I don't have a usual for you."
+)
+PENDING_USUAL_NOT_ADDED_REPLY = (
+    "Nothing added yet. Reply 'yes' to add your usual to your cart, or ask for something else."
+)
+USUAL_DECLINED_REPLY = "Okay, I didn't add anything to your cart."
+
+_USUAL_REQUEST_RE = re.compile(
+    r"^(?:(?:(?:can|could)\s+i\s+(?:have|get)|order|get|give\s+me|repeat|reorder|have|i'?ll\s+have|i\s+want|make\s+it|bring)\s+)?"
+    r"(?:(?:my|the)\s+)?usual(?:\s+order)?"
+    r"(?:\s+please)?$",
+    re.IGNORECASE,
+)
+_USUAL_DECLINE_RE = re.compile(
+    r"^(?:no|nope|nah|cancel|skip|never\s*mind|don'?t(?:\s+add(?:\s+it)?)?)$",
+    re.IGNORECASE,
+)
+
+
+def is_usual_request(text: str) -> bool:
+    """Return True when text asks for the user's usual order."""
+    cleaned = " ".join(text.strip(" \t\r\n.,!?;:'\"()-–—").split())
+    return bool(cleaned) and bool(_USUAL_REQUEST_RE.fullmatch(cleaned))
+
+
+def is_usual_decline(text: str) -> bool:
+    """Return True when text declines adding a pending usual order."""
+    cleaned = " ".join(text.strip(" \t\r\n.,!?;:'\"()-–—").split())
+    return bool(cleaned) and bool(_USUAL_DECLINE_RE.fullmatch(cleaned))
+
+
+def format_usual_reply(usual: services.UsualOrder) -> str:
+    """Format the confirmation prompt for the user's usual order with current prices."""
+    item_parts = [
+        f"{item.quantity}x {item.name} (₹{item.unit_price} each, ₹{item.line_total})"
+        if item.quantity > 1
+        else f"{item.quantity}x {item.name} (₹{item.unit_price})"
+        for item in usual.items
+    ]
+    items_text = ", ".join(item_parts)
+    parts = [f"Your usual from {usual.restaurant_name}? {items_text}. Total: ₹{usual.total}."]
+    if not usual.is_open:
+        parts.append(f"Note: {usual.restaurant_name} is currently closed.")
+    parts.append("Reply 'yes' to add these to your cart.")
+    return " ".join(parts)
+
+
+def format_usual_add_reply(
+    restaurant_name: str,
+    added: list[str],
+    failed: list[str],
+) -> str:
+    """Summarize the result of adding usual items through add_to_cart."""
+    if added and not failed:
+        return f"Added to your cart from {restaurant_name}: {', '.join(added)}. Preview when you're ready to order."
+    if added and failed:
+        return (
+            f"Added to your cart from {restaurant_name}: {', '.join(added)}. "
+            f"Couldn't add: {', '.join(failed)}."
+        )
+    if failed:
+        return f"Couldn't add your usual from {restaurant_name}: {', '.join(failed)}."
+    return "Nothing was added to your cart."
 
 _AFFIRMATIVE_STRIP_CHARS = " \t\r\n.,!?;:'\"()-–—👍👌✅🙏✔✓🤝"
 _AFFIRMATIVE_EMOJI_CHARS = frozenset("👍👌✅🙏✔✓🤝")
@@ -1402,6 +1521,95 @@ def _order_tool_calls_adds_first(
     ]
 
 
+_SENTENCE_BOUNDARY_RE = re.compile(r"([.!?]+)(\s+)|\n+")
+_ABBREVIATIONS = frozenset(
+    {"rs", "mr", "mrs", "ms", "dr", "prof", "st", "e.g", "i.e", "etc", "vs"}
+)
+_TRAILING_WORD_RE = re.compile(r"([A-Za-z][A-Za-z.]*|\d+)$")
+_LIST_MARKER_RE = re.compile(r"(?:^|\n)[ \t]*\d{1,2}$")
+
+
+def _pop_complete_sentences(buffer: str) -> tuple[list[str], str]:
+    """Split buffer into complete sentences ready to guard/send and the trailing remainder."""
+    sentences: list[str] = []
+    start = 0
+    for match in _SENTENCE_BOUNDARY_RE.finditer(buffer):
+        punct = match.group(1)
+        if punct == ".":
+            before = buffer[start : match.start()]
+            word_match = _TRAILING_WORD_RE.search(before)
+            if word_match:
+                token = word_match.group(1).lower()
+                if token in _ABBREVIATIONS:
+                    continue
+                if token.isdigit() and _LIST_MARKER_RE.search(before):
+                    continue
+        sentences.append(buffer[start : match.end()])
+        start = match.end()
+    return sentences, buffer[start:]
+
+
+def _is_false_claim_sentence(sentence: str, prev_sentence: str) -> bool:
+    if claims_order_placed_or_confirmed(sentence):
+        return True
+    if prev_sentence and claims_order_placed_or_confirmed(prev_sentence + sentence):
+        return True
+    return False
+
+
+def _not_placed_reply(has_pending_preview: bool) -> str:
+    return (
+        PENDING_PREVIEW_NOT_PLACED_REPLY
+        if has_pending_preview
+        else NO_PENDING_PREVIEW_NOT_PLACED_REPLY
+    )
+
+
+def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _accumulate_tool_call_deltas(
+    assembled: dict[int, dict[str, Any]],
+    delta_calls: Any,
+) -> None:
+    for pos, call in enumerate(delta_calls or []):
+        raw_index = _get_field(call, "index", None)
+        index = raw_index if isinstance(raw_index, int) and not isinstance(raw_index, bool) else pos
+        entry = assembled.get(index)
+        if entry is None:
+            entry = {"id": "", "name_parts": [], "args_parts": [], "extra_content": None}
+            assembled[index] = entry
+        call_id = _get_field(call, "id", None)
+        if call_id:
+            entry["id"] = str(call_id)
+        fn = _get_field(call, "function", None)
+        if fn is not None:
+            name = _get_field(fn, "name", None)
+            if name:
+                entry["name_parts"].append(str(name))
+            raw_args = _get_field(fn, "arguments", None)
+            if raw_args is not None and raw_args != "":
+                entry["args_parts"].append(str(raw_args))
+        extra = _extract_tool_call_extra_content(call)
+        if extra is not None:
+            entry["extra_content"] = extra
+
+
+def _finalize_tool_calls(assembled: dict[int, dict[str, Any]]) -> list[_ExtractedToolCall]:
+    return [
+        _ExtractedToolCall(
+            id=entry["id"],
+            name="".join(entry["name_parts"]),
+            raw_args="".join(entry["args_parts"]) or "{}",
+            extra_content=entry["extra_content"],
+        )
+        for _, entry in sorted(assembled.items())
+    ]
+
+
 def _extract_tool_calls(message: Any) -> list[_ExtractedToolCall]:
     calls = getattr(message, "tool_calls", None) or []
     extracted: list[_ExtractedToolCall] = []
@@ -1446,6 +1654,46 @@ async def run_genie_turn(
             else None
         )
         if options_key is not None and messages and messages[-1].content == "yes":
+            pending_usual = pop_pending_usual(options_key)
+            if pending_usual is not None:
+                added_parts: list[str] = []
+                failed_parts: list[str] = []
+                last_cart: dict[str, Any] | None = None
+                async with Client(mcp_url, auth=BearerAuth(user_token)) as mcp_client:
+                    for idx, item in enumerate(pending_usual.items, start=1):
+                        call_id = f"usual-{idx}"
+                        args = {"dish_id": item.dish_id, "quantity": item.quantity}
+                        yield {
+                            "type": "tool_call",
+                            "id": call_id,
+                            "name": "add_to_cart",
+                            "arguments": args,
+                        }
+                        payload, is_error = await _run_mcp_tool(mcp_client, "add_to_cart", args)
+                        yield {
+                            "type": "tool_result",
+                            "id": call_id,
+                            "name": "add_to_cart",
+                            "is_error": is_error,
+                            "result": _ui_safe_tool_payload(payload),
+                        }
+                        if is_error:
+                            reason = str(payload.get("error", "Could not add item"))
+                            failed_parts.append(f"{item.name} ({reason})")
+                        else:
+                            last_cart = payload
+                            added_parts.append(f"{item.quantity}x {item.name}")
+                if last_cart is not None:
+                    yield {"type": "cart", "cart": last_cart}
+                yield {
+                    "type": "assistant",
+                    "text": format_usual_add_reply(
+                        pending_usual.restaurant_name, added_parts, failed_parts
+                    ),
+                }
+                yield {"type": "done", "steps": 0, "limit_reached": False}
+                return
+
             pending = pop_pending_preview(options_key)
             if pending is not None:
                 order = await place_order_via_mcp(
@@ -1482,6 +1730,44 @@ async def run_genie_turn(
             options_key is not None
             and messages
             and messages[-1].content != "yes"
+            and get_pending_usual(options_key) is not None
+            and not is_usual_request(messages[-1].content)
+        ):
+            if is_usual_decline(messages[-1].content):
+                clear_pending_usual(options_key)
+                yield {"type": "assistant", "text": USUAL_DECLINED_REPLY}
+                yield {"type": "done", "steps": 0, "limit_reached": False}
+                return
+            if is_non_exact_affirmative(messages[-1].content):
+                yield {"type": "assistant", "text": PENDING_USUAL_NOT_ADDED_REPLY}
+                yield {"type": "done", "steps": 0, "limit_reached": False}
+                return
+            clear_pending_usual(options_key)
+
+        if messages and is_usual_request(messages[-1].content):
+            if options_key is not None:
+                clear_pending_preview(options_key)
+                clear_pending_usual(options_key)
+            effective_user_id = (
+                user_id
+                if user_id is not None
+                else await asyncio.to_thread(services.authenticate, user_token)
+            )
+            usual = await asyncio.to_thread(services.get_usual, effective_user_id)
+            if usual is None:
+                yield {"type": "assistant", "text": NO_USUAL_HISTORY_REPLY}
+                yield {"type": "done", "steps": 0, "limit_reached": False}
+                return
+            if options_key is not None:
+                set_pending_usual(options_key, usual)
+            yield {"type": "assistant", "text": format_usual_reply(usual)}
+            yield {"type": "done", "steps": 0, "limit_reached": False}
+            return
+
+        if (
+            options_key is not None
+            and messages
+            and messages[-1].content != "yes"
             and get_pending_preview(options_key) is not None
             and is_non_exact_affirmative(messages[-1].content)
         ):
@@ -1507,6 +1793,7 @@ async def run_genie_turn(
         if options_key is not None and len(messages) == 1:
             clear_shown_options(options_key)
             clear_pending_preview(options_key)
+            clear_pending_usual(options_key)
         shown_options = (
             get_shown_options(options_key, profile=profile_snapshot)
             if options_key is not None
@@ -1535,6 +1822,7 @@ async def run_genie_turn(
                     model=active_model,
                     messages=llm_messages,
                     tools=allowed_tools,
+                    stream=True,
                 )
                 response = None
                 tool_use_retried = False
@@ -1576,17 +1864,63 @@ async def run_genie_turn(
                         429,
                         "LLM rate limit reached; please try again shortly",
                     )
-                choice = response.choices[0]
-                assistant_msg = choice.message
-                content = getattr(assistant_msg, "content", None) or ""
-                tool_calls = _extract_tool_calls(assistant_msg)
+
+                guard_triggered = False
+                if hasattr(response, "__aiter__"):
+                    content_parts: list[str] = []
+                    assembled_calls: dict[int, dict[str, Any]] = {}
+                    sentence_buf = ""
+                    prev_sentence = ""
+                    saw_tool_calls = False
+                    suppress_deltas = turn_preview is not None
+
+                    async for chunk in response:
+                        choices = _get_field(chunk, "choices", None) or []
+                        if not choices:
+                            continue
+                        delta = _get_field(choices[0], "delta", None)
+                        if delta is None:
+                            continue
+                        delta_calls = _get_field(delta, "tool_calls", None)
+                        if delta_calls:
+                            saw_tool_calls = True
+                            suppress_deltas = True
+                            _accumulate_tool_call_deltas(assembled_calls, delta_calls)
+                        delta_content = _get_field(delta, "content", None)
+                        if isinstance(delta_content, str) and delta_content:
+                            content_parts.append(delta_content)
+                            if not suppress_deltas and not guard_triggered:
+                                sentence_buf += delta_content
+                                ready, sentence_buf = _pop_complete_sentences(sentence_buf)
+                                for sentence in ready:
+                                    if _is_false_claim_sentence(sentence, prev_sentence):
+                                        guard_triggered = True
+                                        sentence_buf = ""
+                                        break
+                                    prev_sentence = sentence
+                                    yield {"type": "delta", "text": sentence}
+
+                    content = "".join(content_parts)
+                    tool_calls = _finalize_tool_calls(assembled_calls)
+
+                    if not suppress_deltas and not guard_triggered and not saw_tool_calls and sentence_buf:
+                        if _is_false_claim_sentence(sentence_buf, prev_sentence):
+                            guard_triggered = True
+                        else:
+                            yield {"type": "delta", "text": sentence_buf}
+                else:
+                    choice = response.choices[0]
+                    assistant_msg = choice.message
+                    content = getattr(assistant_msg, "content", None) or ""
+                    tool_calls = _extract_tool_calls(assistant_msg)
 
                 if not tool_calls:
-                    reply_text = (
-                        format_preview_reply(turn_preview)
-                        if turn_preview is not None
-                        else guard_assistant_text(content, has_pending_preview=has_pending)
-                    )
+                    if turn_preview is not None:
+                        reply_text = format_preview_reply(turn_preview)
+                    elif guard_triggered:
+                        reply_text = _not_placed_reply(has_pending)
+                    else:
+                        reply_text = guard_assistant_text(content, has_pending_preview=has_pending)
                     yield {"type": "assistant", "text": reply_text}
                     yield {"type": "done", "steps": step, "limit_reached": False}
                     return
@@ -1596,10 +1930,12 @@ async def run_genie_turn(
                     and turn_preview is None
                     and not any(call.name == "preview_order" for call in tool_calls)
                 ):
-                    yield {
-                        "type": "assistant",
-                        "text": guard_assistant_text(content, has_pending_preview=has_pending),
-                    }
+                    pre_tool_text = (
+                        _not_placed_reply(has_pending)
+                        if guard_triggered
+                        else guard_assistant_text(content, has_pending_preview=has_pending)
+                    )
+                    yield {"type": "assistant", "text": pre_tool_text}
 
                 convo.append(
                     {
@@ -1737,12 +2073,14 @@ async def run_genie_turn(
                         turn_preview = payload
                         has_pending = bool(payload.get("confirmation_id"))
                         if options_key is not None:
+                            clear_pending_usual(options_key)
                             set_pending_preview(options_key, payload)
                         yield {"type": "preview", "preview": payload}
                     elif is_error and name == "preview_order":
                         turn_preview = None
                         has_pending = False
                         if options_key is not None:
+                            clear_pending_usual(options_key)
                             clear_pending_preview(options_key)
 
                     convo.append(
