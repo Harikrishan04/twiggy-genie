@@ -38,7 +38,7 @@ Branch naming: `task/<id>-<slug>`. One PR per task, PR title = task id + title.
   Typed schemas, bearer auth middleware, tool-error shapes, verified against
   MCP Inspector. `description` is never returned by any tool; test that
   all 8 injected restaurants leak no text.
-- [ ] **T08 — Genie agent skeleton** `task/t08-agent-skeleton` (needs T07)
+- [ ] **T08 — Genie agent skeleton** `task/t08-agent-skeleton` (needs T07) — `in_progress`
   Plain Python tool loop over MCP, consent gate, ask-or-act rule
   (ARCHITECTURE.md), streaming chat page, live cart panel.
 
