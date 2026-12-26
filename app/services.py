@@ -610,6 +610,7 @@ OrderStatus = Literal[
 
 class PreviewOrderInput(InputModel):
     acknowledge_high_value: bool = Field(default=False, strict=True)
+    acknowledge_over_budget: bool = Field(default=False, strict=True)
 
 
 class PlaceOrderInput(InputModel):
@@ -643,9 +644,12 @@ class Order(BaseModel):
     events: list[OrderEvent]
 
 
-def _cart_hash(items: list[CartItem]) -> str:
-    payload = [[item.dish_id, item.quantity, item.unit_price] for item in items]
-    encoded = json.dumps(payload, separators=(",", ":")).encode()
+def _cart_hash(items: list[CartItem], default_budget: int | None) -> str:
+    payload = {
+        "items": [[item.dish_id, item.quantity, item.unit_price] for item in items],
+        "default_budget": default_budget,
+    }
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -725,15 +729,18 @@ def preview_order(
         over_budget = profile.default_budget is not None and total > profile.default_budget
         requires_reconfirm = total > HIGH_VALUE_THRESHOLD
 
+        needs_high_value_ack = requires_reconfirm and not opts.acknowledge_high_value
+        needs_budget_ack = over_budget and not opts.acknowledge_over_budget
+
         confirmation_id: UUID | None = None
         expires_at: datetime | None = None
-        if not requires_reconfirm or opts.acknowledge_high_value:
+        if not needs_high_value_ack and not needs_budget_ack:
             row = conn.execute(
                 """INSERT INTO order_confirmations
                    (user_id, cart_hash, total, requires_reconfirm, expires_at)
                    VALUES (%s, %s, %s, %s, now() + %s)
                    RETURNING id, expires_at""",
-                (user_id, _cart_hash(items), total, requires_reconfirm, CONFIRMATION_LIFETIME),
+                (user_id, _cart_hash(items, profile.default_budget), total, requires_reconfirm, CONFIRMATION_LIFETIME),
             ).fetchone()
             confirmation_id = row["id"]
             expires_at = row["expires_at"]
@@ -832,8 +839,8 @@ def place_order(user_id: UUID, data: PlaceOrderInput) -> Order:
         confirmation = _consume_confirmation(conn, user_id, data.confirmation_id)
         cart_id, restaurant, items, _ = _validate_cart_for_order(conn, profile)
         total = sum(item.line_total for item in items)
-        if confirmation["cart_hash"] != _cart_hash(items) or confirmation["total"] != total:
-            raise ServiceError(409, "Cart or prices have changed since preview")
+        if confirmation["cart_hash"] != _cart_hash(items, profile.default_budget) or confirmation["total"] != total:
+            raise ServiceError(409, "Cart, prices, or budget have changed since preview")
 
         db_now = conn.execute("SELECT now() AS now").fetchone()["now"]
         order = conn.execute(
