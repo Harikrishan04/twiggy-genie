@@ -122,3 +122,4 @@ Things to know about this run:
 - A reply like “replace it with 3” can be read as a quantity instead of option 3.
 - There is no per-user rate limit, so heavy use can exhaust the model quota. MCP ordering needs no model.
 - Delivery time uses a fixed centre point per city, not the user’s address.
+- Genie streams tool calls and results live, but reply text arrives all at once.
