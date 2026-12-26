@@ -220,27 +220,112 @@
       background: var(--tool-bg);
       border: 1px solid var(--border);
       border-radius: 8px;
+      font-size: 12px;
+      overflow: hidden;
+    }
+    .tool-card-toggle {
+      width: 100%;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: var(--text);
       padding: 8px 10px;
       font-size: 12px;
-    }
-    .tool-card summary {
-      cursor: pointer;
       font-weight: 600;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      text-align: left;
+    }
+    .tool-card-toggle:hover {
+      background: #e7ecf2;
+    }
+    .tool-card-toggle:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+    .tool-card-heading {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .tool-arrow {
+      display: inline-block;
+      transition: transform 0.15s ease;
+      font-size: 11px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .tool-card.open .tool-arrow {
+      transform: rotate(90deg);
+    }
+    .tool-card-body {
+      padding: 8px 10px 10px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
     }
     .tool-card pre {
-      margin: 6px 0 0;
+      margin: 0;
       padding: 6px;
       background: #fff;
       border: 1px solid var(--border);
       border-radius: 4px;
-      overflow-x: auto;
+      overflow: auto;
+      max-height: 240px;
       white-space: pre-wrap;
       word-break: break-word;
       font-size: 11px;
+    }
+    .tool-list {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .tool-list-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .tool-list-row:last-child {
+      border-bottom: 0;
+    }
+    .tool-list-main {
+      font-weight: 600;
+      color: var(--text);
+      min-width: 0;
+      word-break: break-word;
+    }
+    .tool-list-meta {
+      color: var(--muted);
+      font-size: 11px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .tool-list-total {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      font-weight: 700;
+      background: #f9fafb;
+      border-top: 1px solid var(--border);
+    }
+    .tool-error {
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err-text);
+      padding: 6px 8px;
+      border-radius: 4px;
+      word-break: break-word;
     }
     .badge {
       display: inline-block;
@@ -281,6 +366,47 @@
       gap: 8px;
       flex-wrap: wrap;
       margin-top: 10px;
+    }
+    .order-card {
+      border: 1px solid var(--ok-border);
+      background: #f5fbf7;
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 14px;
+    }
+    .order-card h3 {
+      margin: 0 0 8px;
+      font-size: 15px;
+      color: var(--ok-text);
+    }
+    .order-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 8px;
+      word-break: break-all;
+    }
+    .status-line {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .spinner {
+      display: inline-block;
+      width: 12px;
+      height: 12px;
+      border: 2px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      flex-shrink: 0;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
     }
     #chat-form {
       display: flex;
@@ -401,7 +527,7 @@
     <section class="panel" aria-label="Chat">
       <div class="panel-header">
         <span>Chat</span>
-        <span id="stream-status" class="muted"></span>
+        <span id="stream-status" class="status-line" aria-live="polite"></span>
       </div>
       <div id="chat-log"></div>
       <form id="chat-form">
@@ -426,6 +552,7 @@
     let token = localStorage.getItem(TOKEN_KEY) || "";
     let chatHistory = [];
     let toolCardsById = new Map();
+    let toolCardSeq = 0;
     let streaming = false;
 
     const authSection = document.getElementById("auth-section");
@@ -504,29 +631,248 @@
       scrollChat();
     }
 
+    const SENSITIVE_EXACT_KEYS = new Set([
+      "confirmation_id",
+      "token",
+      "access_token",
+      "refresh_token",
+      "id_token",
+      "bearer_token",
+      "api_key",
+      "authorization",
+    ]);
+    const ORDER_CART_TOOLS = new Set([
+      "add_to_cart",
+      "view_cart",
+      "preview_order",
+      "place_order",
+      "track_order",
+      "cancel_order",
+    ]);
+
+    function isSensitiveKey(key) {
+      const lowered = String(key).trim().toLowerCase();
+      return (
+        SENSITIVE_EXACT_KEYS.has(lowered) ||
+        lowered.endsWith("_token") ||
+        lowered.endsWith("_confirmation_id")
+      );
+    }
+
+    function sanitizeForDisplay(value) {
+      if (Array.isArray(value)) {
+        return value.map(sanitizeForDisplay);
+      }
+      if (value && typeof value === "object") {
+        const out = {};
+        for (const [k, v] of Object.entries(value)) {
+          if (isSensitiveKey(k)) continue;
+          out[k] = sanitizeForDisplay(v);
+        }
+        return out;
+      }
+      return value;
+    }
+
+    function makeSectionLabel(text) {
+      const label = document.createElement("div");
+      label.className = "muted";
+      label.textContent = text;
+      return label;
+    }
+
+    function makeJsonPre(value) {
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(sanitizeForDisplay(value), null, 2);
+      return pre;
+    }
+
+    function makeListRow(mainText, metaText) {
+      const row = document.createElement("div");
+      row.className = "tool-list-row";
+      const main = document.createElement("span");
+      main.className = "tool-list-main";
+      main.textContent = mainText;
+      row.appendChild(main);
+      if (metaText) {
+        const meta = document.createElement("span");
+        meta.className = "tool-list-meta";
+        meta.textContent = metaText;
+        row.appendChild(meta);
+      }
+      return row;
+    }
+
+    function renderToolResultContent(container, name, result, isError) {
+      container.textContent = "";
+      const safe = sanitizeForDisplay(result);
+
+      if (isError) {
+        const errBox = document.createElement("div");
+        errBox.className = "tool-error";
+        if (safe && typeof safe === "object") {
+          const reason = typeof safe.error === "string"
+            ? safe.error
+            : typeof safe.detail === "string"
+              ? safe.detail
+              : "";
+          errBox.textContent = reason || "Tool call failed.";
+        } else if (typeof safe === "string" && safe.trim()) {
+          errBox.textContent = safe;
+        } else {
+          errBox.textContent = "Tool call failed.";
+        }
+        container.appendChild(errBox);
+        return;
+      }
+
+      if (name === "search_restaurants" && safe && Array.isArray(safe.restaurants)) {
+        const list = document.createElement("div");
+        list.className = "tool-list";
+        if (safe.restaurants.length === 0) {
+          list.appendChild(makeListRow("No matching restaurants found.", ""));
+        } else {
+          for (const r of safe.restaurants) {
+            const parts = [];
+            if (r.cuisine) parts.push(String(r.cuisine));
+            if (r.rating !== undefined && r.rating !== null) parts.push(`★ ${r.rating}`);
+            if (r.eta_minutes !== undefined && r.eta_minutes !== null) parts.push(`${r.eta_minutes} min`);
+            list.appendChild(makeListRow(String(r.name || r.id || "Restaurant"), parts.join(" • ")));
+          }
+        }
+        container.appendChild(list);
+        return;
+      }
+
+      if (name === "get_menu" && safe && Array.isArray(safe.dishes)) {
+        if (safe.name || safe.cuisine) {
+          const info = [safe.name, safe.cuisine].filter(Boolean).join(" • ");
+          const eta = safe.eta_minutes !== undefined && safe.eta_minutes !== null
+            ? ` • ETA ${safe.eta_minutes} min`
+            : "";
+          container.appendChild(makeSectionLabel(`${info}${eta}`));
+        }
+        const list = document.createElement("div");
+        list.className = "tool-list";
+        if (safe.dishes.length === 0) {
+          list.appendChild(makeListRow("No eligible dishes available.", ""));
+        } else {
+          for (const d of safe.dishes) {
+            const parts = [];
+            if (d.price !== undefined && d.price !== null) parts.push(`₹${d.price}`);
+            if (d.veg_type) parts.push(String(d.veg_type));
+            if (d.spice_level !== undefined && d.spice_level !== null) parts.push(`spice ${d.spice_level}`);
+            list.appendChild(makeListRow(String(d.name || d.id || "Dish"), parts.join(" • ")));
+          }
+        }
+        container.appendChild(list);
+        return;
+      }
+
+      if (ORDER_CART_TOOLS.has(name) && safe && typeof safe === "object" && (Array.isArray(safe.items) || safe.total !== undefined)) {
+        const metaBits = [];
+        if (safe.restaurant_id) metaBits.push(`Restaurant: ${safe.restaurant_id}`);
+        if (safe.status) metaBits.push(`Status: ${safe.status}`);
+        if (safe.eta_minutes !== undefined && safe.eta_minutes !== null) metaBits.push(`ETA ~${safe.eta_minutes} min`);
+        if (metaBits.length > 0) {
+          container.appendChild(makeSectionLabel(metaBits.join(" • ")));
+        }
+
+        const list = document.createElement("div");
+        list.className = "tool-list";
+        const items = Array.isArray(safe.items) ? safe.items : [];
+        if (items.length === 0) {
+          list.appendChild(makeListRow("No items.", ""));
+        } else {
+          for (const item of items) {
+            const qty = item.quantity !== undefined && item.quantity !== null ? item.quantity : "?";
+            const unitPrice = item.unit_price !== undefined && item.unit_price !== null ? `₹${item.unit_price} each` : "";
+            const lineTotal = item.line_total !== undefined && item.line_total !== null ? `₹${item.line_total}` : "";
+            const meta = [unitPrice, lineTotal].filter(Boolean).join(" → ");
+            list.appendChild(makeListRow(`${item.name || item.dish_id || "Item"} × ${qty}`, meta));
+          }
+        }
+        if (safe.total !== undefined && safe.total !== null) {
+          const totalRow = document.createElement("div");
+          totalRow.className = "tool-list-total";
+          const tLabel = document.createElement("span");
+          tLabel.textContent = "Total";
+          const tVal = document.createElement("span");
+          tVal.textContent = `₹${safe.total}`;
+          totalRow.appendChild(tLabel);
+          totalRow.appendChild(tVal);
+          list.appendChild(totalRow);
+        }
+        container.appendChild(list);
+
+        if (Array.isArray(safe.events) && safe.events.length > 0) {
+          const evList = document.createElement("div");
+          evList.className = "tool-list";
+          for (const ev of safe.events) {
+            evList.appendChild(makeListRow(String(ev.status || "Event"), ev.occurred_at ? String(ev.occurred_at) : ""));
+          }
+          container.appendChild(makeSectionLabel("Events"));
+          container.appendChild(evList);
+        }
+        return;
+      }
+
+      container.appendChild(makeJsonPre(safe));
+    }
+
     function addToolCallCard(event) {
-      const details = document.createElement("details");
-      details.className = "tool-card";
-      const summary = document.createElement("summary");
+      const card = document.createElement("div");
+      card.className = "tool-card";
+      const bodyId = `tool-card-body-${++toolCardSeq}`;
+
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "tool-card-toggle";
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.setAttribute("aria-controls", bodyId);
+
+      const heading = document.createElement("span");
+      heading.className = "tool-card-heading";
+      const arrow = document.createElement("span");
+      arrow.className = "tool-arrow";
+      arrow.setAttribute("aria-hidden", "true");
+      arrow.textContent = "▸";
       const title = document.createElement("span");
       title.textContent = `Tool: ${event.name}`;
+      heading.appendChild(arrow);
+      heading.appendChild(title);
+
       const badge = document.createElement("span");
       badge.className = "badge";
       badge.textContent = "running";
-      summary.appendChild(title);
-      summary.appendChild(badge);
-      details.appendChild(summary);
 
-      const argsLabel = document.createElement("div");
-      argsLabel.className = "muted";
-      argsLabel.textContent = "Arguments";
-      const argsPre = document.createElement("pre");
-      argsPre.textContent = JSON.stringify(event.arguments || {}, null, 2);
-      details.appendChild(argsLabel);
-      details.appendChild(argsPre);
+      toggle.appendChild(heading);
+      toggle.appendChild(badge);
 
-      chatLog.appendChild(details);
-      toolCardsById.set(event.id, { details, badge });
+      const body = document.createElement("div");
+      body.id = bodyId;
+      body.className = "tool-card-body hidden";
+
+      body.appendChild(makeSectionLabel("Arguments"));
+      body.appendChild(makeJsonPre(event.arguments || {}));
+
+      const resultContainer = document.createElement("div");
+      const resultSection = document.createElement("div");
+      resultSection.className = "hidden";
+      resultSection.appendChild(makeSectionLabel("Result"));
+      resultSection.appendChild(resultContainer);
+      body.appendChild(resultSection);
+
+      toggle.addEventListener("click", () => {
+        const isOpen = card.classList.toggle("open");
+        toggle.setAttribute("aria-expanded", String(isOpen));
+        body.classList.toggle("hidden", !isOpen);
+      });
+
+      card.appendChild(toggle);
+      card.appendChild(body);
+      chatLog.appendChild(card);
+      toolCardsById.set(event.id, { card, toggle, badge, resultSection, resultContainer });
       scrollChat();
     }
 
@@ -538,13 +884,8 @@
       }
       entry.badge.textContent = event.is_error ? "error" : "ok";
       entry.badge.className = `badge ${event.is_error ? "err" : "ok"}`;
-      const resLabel = document.createElement("div");
-      resLabel.className = "muted";
-      resLabel.textContent = "Result";
-      const resPre = document.createElement("pre");
-      resPre.textContent = JSON.stringify(event.result, null, 2);
-      entry.details.appendChild(resLabel);
-      entry.details.appendChild(resPre);
+      entry.resultSection.classList.remove("hidden");
+      renderToolResultContent(entry.resultContainer, event.name, event.result, Boolean(event.is_error));
       scrollChat();
     }
 
@@ -598,6 +939,72 @@
       }
     }
 
+    function setStatus(container, text) {
+      container.textContent = "";
+      if (!text) return;
+      const spinner = document.createElement("span");
+      spinner.className = "spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.textContent = text;
+      container.appendChild(spinner);
+      container.appendChild(label);
+    }
+
+    function renderOrderCard(order, fallbackEtaMinutes) {
+      const card = document.createElement("div");
+      card.className = "order-card";
+
+      const heading = document.createElement("h3");
+      heading.textContent = order.restaurant_id
+        ? `Order placed — ${order.restaurant_id}`
+        : "Order placed";
+      card.appendChild(heading);
+
+      const meta = document.createElement("div");
+      meta.className = "order-meta";
+      const idLine = document.createElement("span");
+      idLine.textContent = `Order ID: ${order.id}`;
+      meta.appendChild(idLine);
+      const statusLine = document.createElement("span");
+      statusLine.textContent = `Status: ${order.status}`;
+      meta.appendChild(statusLine);
+      const eta = order.eta_minutes !== undefined && order.eta_minutes !== null
+        ? order.eta_minutes
+        : fallbackEtaMinutes;
+      if (eta !== undefined && eta !== null) {
+        const etaLine = document.createElement("span");
+        etaLine.textContent = `ETA: ~${eta} min`;
+        meta.appendChild(etaLine);
+      }
+      card.appendChild(meta);
+
+      for (const item of order.items || []) {
+        const row = document.createElement("div");
+        row.className = "cart-item";
+        const left = document.createElement("span");
+        left.textContent = `${item.name} × ${item.quantity}`;
+        const right = document.createElement("span");
+        right.textContent = `₹${item.line_total}`;
+        row.appendChild(left);
+        row.appendChild(right);
+        card.appendChild(row);
+      }
+
+      const totalRow = document.createElement("div");
+      totalRow.className = "cart-total";
+      const tLabel = document.createElement("span");
+      tLabel.textContent = "Total";
+      const tVal = document.createElement("span");
+      tVal.textContent = `₹${order.total}`;
+      totalRow.appendChild(tLabel);
+      totalRow.appendChild(tVal);
+      card.appendChild(totalRow);
+
+      chatLog.appendChild(card);
+      scrollChat();
+    }
+
     function renderPreviewCard(initialPreview) {
       const card = document.createElement("div");
       card.className = "preview-card";
@@ -605,8 +1012,11 @@
       let ackedOverBudget = false;
       let ackedHighValue = false;
       let busy = false;
+      let busyText = "";
+      let confirmSubmitted = false;
+      let showPreviewAgain = false;
 
-      function paint(errorText = "") {
+      function paint(errorText = "", errorKind = "error") {
         card.textContent = "";
         const heading = document.createElement("h3");
         heading.textContent = `Order preview — ${preview.restaurant_id}`;
@@ -652,9 +1062,16 @@
         }
         if (errorText) {
           const e = document.createElement("div");
-          e.className = "error-banner";
+          e.className = errorKind === "warn" ? "warn-banner" : "error-banner";
           e.textContent = errorText;
           card.appendChild(e);
+        }
+        if (busy && busyText) {
+          const statusRow = document.createElement("div");
+          statusRow.className = "status-line";
+          statusRow.setAttribute("aria-live", "polite");
+          setStatus(statusRow, busyText);
+          card.appendChild(statusRow);
         }
 
         const actions = document.createElement("div");
@@ -666,7 +1083,9 @@
           btn.className = "warn";
           btn.disabled = busy;
           btn.textContent = "Acknowledge over budget";
-          btn.addEventListener("click", () => requestPreviewAck(true, ackedHighValue));
+          btn.addEventListener("click", () =>
+            requestPreviewAck(true, ackedHighValue, "Acknowledging over budget...")
+          );
           actions.appendChild(btn);
         }
 
@@ -676,7 +1095,9 @@
           btn.className = "warn";
           btn.disabled = busy;
           btn.textContent = "Acknowledge high value (> ₹2,000)";
-          btn.addEventListener("click", () => requestPreviewAck(ackedOverBudget, true));
+          btn.addEventListener("click", () =>
+            requestPreviewAck(ackedOverBudget, true, "Acknowledging high value...")
+          );
           actions.appendChild(btn);
         }
 
@@ -684,12 +1105,23 @@
           const confirmBtn = document.createElement("button");
           confirmBtn.type = "button";
           confirmBtn.className = "primary";
-          confirmBtn.disabled = busy;
+          confirmBtn.disabled = busy || confirmSubmitted;
           confirmBtn.textContent = preview.requires_reconfirm
             ? "Confirm order (> ₹2,000) — final confirmation"
             : "Confirm order";
           confirmBtn.addEventListener("click", confirmOrder);
           actions.appendChild(confirmBtn);
+        }
+
+        if (showPreviewAgain) {
+          const previewAgainBtn = document.createElement("button");
+          previewAgainBtn.type = "button";
+          previewAgainBtn.disabled = busy;
+          previewAgainBtn.textContent = "Preview again";
+          previewAgainBtn.addEventListener("click", () =>
+            requestPreviewAck(false, false, "Previewing order...")
+          );
+          actions.appendChild(previewAgainBtn);
         }
 
         const dismissBtn = document.createElement("button");
@@ -703,8 +1135,12 @@
         scrollChat();
       }
 
-      async function requestPreviewAck(nextOverBudget, nextHighValue) {
+      async function requestPreviewAck(nextOverBudget, nextHighValue, statusLabel) {
+        if (busy) return;
         busy = true;
+        busyText = statusLabel || "Updating preview...";
+        let nextError = "";
+        let nextErrorKind = "error";
         paint();
         try {
           const resp = await fetch("/api/chat/preview", {
@@ -719,51 +1155,90 @@
             clearSession("Session expired. Please log in again.");
             return;
           }
-          const data = await resp.json();
+          const data = await resp.json().catch(() => ({}));
           if (!resp.ok) {
-            busy = false;
-            paint(data.detail || "Could not update preview");
+            showPreviewAgain = true;
+            nextError = typeof data.detail === "string" && data.detail
+              ? data.detail
+              : "Could not update preview.";
             return;
           }
           ackedOverBudget = nextOverBudget;
           ackedHighValue = nextHighValue;
           preview = data;
-          busy = false;
-          paint();
+          confirmSubmitted = false;
+          showPreviewAgain = false;
         } catch (err) {
+          showPreviewAgain = true;
+          nextError = "Network error while updating preview.";
+        } finally {
           busy = false;
-          paint("Network error while updating preview.");
+          busyText = "";
+          if (card.isConnected) {
+            paint(nextError, nextErrorKind);
+          }
         }
       }
 
       async function confirmOrder() {
+        if (busy || confirmSubmitted) return;
         busy = true;
+        confirmSubmitted = true;
+        busyText = "Placing your order...";
+        let nextError = "";
+        let nextErrorKind = "error";
+        const confirmationId = preview.confirmation_id;
+        const previewEta = preview.eta_minutes;
         paint();
         try {
           const resp = await fetch("/api/chat/confirm", {
             method: "POST",
             headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ confirmation_id: preview.confirmation_id }),
+            body: JSON.stringify({ confirmation_id: confirmationId }),
           });
           if (resp.status === 401) {
             clearSession("Session expired. Please log in again.");
             return;
           }
-          const data = await resp.json();
+          let data;
+          try {
+            data = await resp.json();
+          } catch (parseErr) {
+            if (resp.ok) {
+              preview = Object.assign({}, preview, { confirmation_id: null });
+              showPreviewAgain = true;
+              nextErrorKind = "warn";
+              nextError =
+                "Order status is unknown because the response was lost. " +
+                "It will not be retried automatically — please refresh your cart to check.";
+              return;
+            }
+            data = {};
+          }
           if (!resp.ok) {
-            busy = false;
-            paint(data.detail || "Could not place order");
+            preview = Object.assign({}, preview, { confirmation_id: null });
+            showPreviewAgain = true;
+            nextError = typeof data.detail === "string" && data.detail
+              ? data.detail
+              : "Could not place order.";
             return;
           }
           card.remove();
-          addBanner(
-            "ok",
-            `Order placed! ID: ${data.id} | Status: ${data.status} | Total: ₹${data.total}`
-          );
+          renderOrderCard(data, previewEta);
           await refreshCart();
         } catch (err) {
+          preview = Object.assign({}, preview, { confirmation_id: null });
+          showPreviewAgain = true;
+          nextErrorKind = "warn";
+          nextError =
+            "Order status is unknown because the response was lost. " +
+            "It will not be retried automatically — please refresh your cart to check.";
+        } finally {
           busy = false;
-          paint("Network error while placing order.");
+          busyText = "";
+          if (card.isConnected) {
+            paint(nextError, nextErrorKind);
+          }
         }
       }
 
@@ -875,9 +1350,11 @@
 
     function handleStreamEvent(event) {
       if (event.type === "tool_call") {
+        setStatus(streamStatus, `Running ${event.name}...`);
         addToolCallCard(event);
       } else if (event.type === "tool_result") {
         updateToolCallCard(event);
+        setStatus(streamStatus, "Genie is thinking...");
       } else if (event.type === "cart") {
         renderCart(event.cart);
       } else if (event.type === "preview") {
@@ -887,8 +1364,13 @@
           addMessage("assistant", event.text);
           chatHistory.push({ role: "assistant", content: event.text });
         }
+      } else if (event.type === "status") {
+        setStatus(streamStatus, event.text || "Genie is thinking...");
       } else if (event.type === "error") {
+        setStatus(streamStatus, "");
         addBanner("error", event.detail || "Something went wrong.");
+      } else if (event.type === "done") {
+        setStatus(streamStatus, "");
       }
     }
 
@@ -896,7 +1378,7 @@
       if (!text || streaming) return;
       streaming = true;
       sendBtn.disabled = true;
-      streamStatus.textContent = "Thinking...";
+      setStatus(streamStatus, "Genie is thinking...");
       addMessage("user", text);
       chatHistory.push({ role: "user", content: text });
       try {
@@ -940,7 +1422,7 @@
       } finally {
         streaming = false;
         sendBtn.disabled = false;
-        streamStatus.textContent = "";
+        setStatus(streamStatus, "");
       }
     }
 
