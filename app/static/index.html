@@ -187,6 +187,49 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      flex-wrap: wrap;
+    }
+    .panel-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .voice-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .voice-toggle input {
+      margin: 0;
+      padding: 0;
+    }
+    .voice-status {
+      padding: 6px 16px;
+      font-size: 12px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      background: #f9fafb;
+    }
+    .voice-status.error {
+      background: var(--err-bg);
+      border-top-color: var(--err-border);
+      color: var(--err-text);
+    }
+    #mic-btn {
+      flex-shrink: 0;
+    }
+    #mic-btn.listening {
+      background: var(--err-bg);
+      border-color: var(--err-border);
+      color: var(--err-text);
+      font-weight: 600;
     }
     #chat-log {
       flex: 1;
@@ -527,11 +570,19 @@
     <section class="panel" aria-label="Chat">
       <div class="panel-header">
         <span>Chat</span>
-        <span id="stream-status" class="status-line" aria-live="polite"></span>
+        <div class="panel-header-actions">
+          <label id="tts-toggle-label" class="voice-toggle">
+            <input id="tts-toggle" type="checkbox">
+            <span>Read replies aloud</span>
+          </label>
+          <span id="stream-status" class="status-line" aria-live="polite"></span>
+        </div>
       </div>
       <div id="chat-log"></div>
+      <div id="voice-status" class="voice-status hidden" role="status" aria-live="polite"></div>
       <form id="chat-form">
         <textarea id="chat-input" rows="1" maxlength="500" placeholder="Ask for food, manage your cart, or say preview my order..."></textarea>
+        <button id="mic-btn" type="button" class="hidden" aria-label="Start voice input" aria-pressed="false" title="Voice input (en-IN)">Mic</button>
         <button id="send-btn" class="primary" type="submit">Send</button>
       </form>
     </section>
@@ -580,10 +631,231 @@
     const chatLog = document.getElementById("chat-log");
     const chatForm = document.getElementById("chat-form");
     const chatInput = document.getElementById("chat-input");
+    const micBtn = document.getElementById("mic-btn");
+    const voiceStatus = document.getElementById("voice-status");
+    const ttsToggleLabel = document.getElementById("tts-toggle-label");
+    const ttsToggle = document.getElementById("tts-toggle");
     const sendBtn = document.getElementById("send-btn");
     const streamStatus = document.getElementById("stream-status");
     const cartBody = document.getElementById("cart-body");
     const refreshCartBtn = document.getElementById("refresh-cart-btn");
+
+    const VOICE_LANG = "en-IN";
+    const SpeechRecognitionCtor =
+      typeof window.SpeechRecognition === "function"
+        ? window.SpeechRecognition
+        : typeof window.webkitSpeechRecognition === "function"
+          ? window.webkitSpeechRecognition
+          : null;
+    const speechSynth =
+      window.speechSynthesis &&
+      typeof window.speechSynthesis.speak === "function" &&
+      typeof window.SpeechSynthesisUtterance === "function"
+        ? window.speechSynthesis
+        : null;
+    let recognition = null;
+    let listening = false;
+    let voiceErrorActive = false;
+
+    function setVoiceStatus(message, isError = false) {
+      if (!message) {
+        voiceStatus.textContent = "";
+        voiceStatus.classList.add("hidden");
+        voiceStatus.classList.remove("error");
+        voiceErrorActive = false;
+        return;
+      }
+      voiceStatus.textContent = message;
+      voiceStatus.classList.remove("hidden");
+      voiceStatus.classList.toggle("error", isError);
+      voiceErrorActive = isError;
+    }
+
+    function setMicListening(active) {
+      listening = active;
+      micBtn.classList.toggle("listening", active);
+      micBtn.setAttribute("aria-pressed", String(active));
+      micBtn.setAttribute("aria-label", active ? "Stop voice input" : "Start voice input");
+      micBtn.textContent = active ? "Stop" : "Mic";
+    }
+
+    function stopSpeech() {
+      if (speechSynth && typeof speechSynth.cancel === "function") {
+        try {
+          speechSynth.cancel();
+        } catch (err) {
+          // Ignore synthesis cancel errors.
+        }
+      }
+    }
+
+    function speakReply(text) {
+      if (!speechSynth || !ttsToggle.checked || !text) return;
+      try {
+        stopSpeech();
+        const utterance = new window.SpeechSynthesisUtterance(text);
+        utterance.lang = VOICE_LANG;
+        speechSynth.speak(utterance);
+      } catch (err) {
+        // Ignore synthesis errors so chat continues normally.
+      }
+    }
+
+    function cancelRecognition() {
+      if (!recognition) {
+        setMicListening(false);
+        return;
+      }
+      const current = recognition;
+      recognition = null;
+      setMicListening(false);
+      try {
+        current.abort();
+      } catch (err) {
+        // Ignore abort errors.
+      }
+    }
+
+    function stopRecognition() {
+      if (!recognition || !listening) return;
+      try {
+        recognition.stop();
+      } catch (err) {
+        cancelRecognition();
+      }
+    }
+
+    function appendRecognisedText(transcript) {
+      const cleaned = transcript.trim();
+      if (!cleaned) return;
+      const existing = chatInput.value;
+      const needsSpace = existing.length > 0 && !/\s$/.test(existing);
+      const next = existing + (needsSpace ? " " : "") + cleaned;
+      const maxLen = chatInput.maxLength > 0 ? chatInput.maxLength : 500;
+      const truncated = next.length > maxLen;
+      chatInput.value = truncated ? next.slice(0, maxLen) : next;
+      chatInput.focus();
+      if (truncated) {
+        setVoiceStatus(`Voice input trimmed to ${maxLen} characters.`, false);
+      } else {
+        setVoiceStatus("Review the text and press Send when ready.", false);
+      }
+    }
+
+    function getSpeechErrorMessage(errorCode) {
+      if (errorCode === "not-allowed" || errorCode === "service-not-allowed") {
+        return "Microphone permission was denied. Please allow microphone access in your browser settings to use voice input.";
+      }
+      if (errorCode === "audio-capture") {
+        return "No microphone was found. Check your audio device and try again.";
+      }
+      if (errorCode === "no-speech") {
+        return "No speech was detected. Please try again.";
+      }
+      if (errorCode === "network") {
+        return "Voice recognition failed due to a network error. Please try again.";
+      }
+      return "Voice input could not start or stopped unexpectedly. Please try again or type your message.";
+    }
+
+    function setupVoiceControls() {
+      ttsToggle.checked = false;
+      if (!speechSynth) {
+        ttsToggle.disabled = true;
+        ttsToggleLabel.classList.add("hidden");
+      } else {
+        ttsToggle.addEventListener("change", () => {
+          if (!ttsToggle.checked) {
+            stopSpeech();
+          }
+        });
+      }
+
+      if (!SpeechRecognitionCtor) {
+        micBtn.classList.add("hidden");
+        return;
+      }
+
+      micBtn.classList.remove("hidden");
+      micBtn.addEventListener("click", () => {
+        if (listening && recognition) {
+          stopRecognition();
+          return;
+        }
+        setVoiceStatus("");
+        let instance;
+        try {
+          instance = new SpeechRecognitionCtor();
+        } catch (err) {
+          setVoiceStatus("Voice input is unavailable in this browser.", true);
+          return;
+        }
+        instance.lang = VOICE_LANG;
+        instance.continuous = false;
+        instance.interimResults = false;
+        recognition = instance;
+
+        instance.onstart = () => {
+          if (recognition !== instance) return;
+          setMicListening(true);
+          setVoiceStatus("Listening (en-IN)...", false);
+        };
+
+        instance.onresult = (event) => {
+          if (recognition !== instance) return;
+          const parts = [];
+          const results = event && event.results ? event.results : [];
+          const startIdx = event && typeof event.resultIndex === "number" ? event.resultIndex : 0;
+          for (let i = startIdx; i < results.length; i++) {
+            const result = results[i];
+            if (!result) continue;
+            if (result.isFinal === false) continue;
+            const alt = result[0];
+            if (alt && typeof alt.transcript === "string") {
+              const chunk = alt.transcript.trim();
+              if (chunk) parts.push(chunk);
+            }
+          }
+          if (parts.length > 0) {
+            appendRecognisedText(parts.join(" "));
+          }
+        };
+
+        instance.onerror = (event) => {
+          if (recognition !== instance) return;
+          const code = event && typeof event.error === "string" ? event.error : "";
+          setMicListening(false);
+          if (code === "aborted") {
+            if (!voiceErrorActive) setVoiceStatus("");
+            return;
+          }
+          setVoiceStatus(getSpeechErrorMessage(code), true);
+        };
+
+        instance.onend = () => {
+          if (recognition !== instance) return;
+          recognition = null;
+          setMicListening(false);
+          if (voiceStatus.textContent === "Listening (en-IN)...") {
+            setVoiceStatus("");
+          }
+        };
+
+        try {
+          instance.start();
+        } catch (err) {
+          recognition = null;
+          setMicListening(false);
+          const isDenied = err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError");
+          setVoiceStatus(
+            isDenied
+              ? getSpeechErrorMessage("not-allowed")
+              : "Could not start voice input. Please try again or type your message.",
+            true
+          );
+        }
+      });
+    }
 
     function showAuthError(message) {
       if (!message) {
@@ -612,6 +884,10 @@
     }
 
     function clearSession(message = "") {
+      cancelRecognition();
+      stopSpeech();
+      ttsToggle.checked = false;
+      setVoiceStatus("");
       token = "";
       localStorage.removeItem(TOKEN_KEY);
       conversationId = newConversationId();
@@ -1380,6 +1656,7 @@
         if (event.text) {
           addMessage("assistant", event.text);
           chatHistory.push({ role: "assistant", content: event.text });
+          speakReply(event.text);
         }
       } else if (event.type === "status") {
         setStatus(streamStatus, event.text || "Genie is thinking...");
@@ -1450,6 +1727,7 @@
       e.preventDefault();
       const text = chatInput.value.trim();
       if (!text) return;
+      if (!listening) setVoiceStatus("");
       chatInput.value = "";
       await sendChat(text);
     });
@@ -1460,6 +1738,8 @@
         chatForm.requestSubmit();
       }
     });
+
+    setupVoiceControls();
 
     if (token) {
       enterApp();
