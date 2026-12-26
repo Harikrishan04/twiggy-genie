@@ -30,11 +30,20 @@ REASONING_EFFORT = "low"
 MAX_HISTORY_USER_TURNS = 3
 MAX_LLM_RESTAURANTS = 3
 MAX_LLM_DISHES = 8
+MAX_SHOWN_OPTIONS = 16
 MAX_LLM_ORDER_EVENTS = 5
 MAX_CACHED_CHATS = 500
 TARGET_REQUEST_TOKENS = 3000
 OMITTED_TOOL_NOTE = '{"note":"older tool result omitted"}'
-_LAST_SHOWN_OPTIONS: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+
+
+@dataclass
+class _ShownOptionsEntry:
+    profile: tuple[str, tuple[str, ...], str] | None
+    options: list[dict[str, Any]]
+
+
+_LAST_SHOWN_OPTIONS: OrderedDict[str, _ShownOptionsEntry] = OrderedDict()
 EXCLUDED_TOOLS = frozenset({"place_order"})
 FORBIDDEN_PREVIEW_ARGS = frozenset({"acknowledge_high_value", "acknowledge_over_budget"})
 PLACEHOLDER_VALUES = frozenset({"", "replace-me", "replace-with-a-tool-calling-model"})
@@ -90,6 +99,7 @@ class ChatMessage(BaseModel):
 
 class ChatInput(services.InputModel):
     messages: list[ChatMessage] = Field(min_length=1, max_length=40)
+    conversation_id: UUID | None = None
 
     @model_validator(mode="after")
     def ends_with_user_message(self) -> "ChatInput":
@@ -699,27 +709,56 @@ async def place_order_via_mcp(
     return payload
 
 
-def _chat_options_key(user_id: UUID | None, user_token: str) -> str:
-    if user_id is not None:
-        return f"user:{user_id}"
-    return f"token:{hashlib.sha256(user_token.encode('utf-8')).hexdigest()}"
+def _chat_options_key(
+    user_id: UUID | None,
+    user_token: str,
+    conversation_id: UUID | str,
+) -> str:
+    user_part = (
+        f"user:{user_id}"
+        if user_id is not None
+        else f"token:{hashlib.sha256(user_token.encode('utf-8')).hexdigest()}"
+    )
+    return f"{user_part}:conv:{conversation_id}"
 
 
-def get_shown_options(key: str) -> list[dict[str, Any]]:
-    """Return a copy of the last shown dish options for a user chat."""
-    options = _LAST_SHOWN_OPTIONS.get(key)
-    if not options:
+def _profile_snapshot(user_id: UUID | None) -> tuple[str, tuple[str, ...], str] | None:
+    if user_id is None:
+        return None
+    profile = services.get_profile(user_id)
+    diet = profile.diet.value if hasattr(profile.diet, "value") else str(profile.diet)
+    allergens = tuple(sorted(str(item) for item in profile.allergens))
+    return (str(diet), allergens, str(profile.city))
+
+
+def get_shown_options(
+    key: str,
+    profile: tuple[str, tuple[str, ...], str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return saved dish options for a chat, dropping them if diet, allergens, or city changed."""
+    entry = _LAST_SHOWN_OPTIONS.get(key)
+    if entry is None or not entry.options:
+        return []
+    if entry.profile != profile:
+        _LAST_SHOWN_OPTIONS.pop(key, None)
         return []
     _LAST_SHOWN_OPTIONS.move_to_end(key)
-    return [dict(item) for item in options]
+    return [dict(item) for item in entry.options]
 
 
-def set_shown_options(key: str, options: list[dict[str, Any]]) -> None:
-    """Save or clear the last shown dish options for a user chat (bounded LRU)."""
+def set_shown_options(
+    key: str,
+    options: list[dict[str, Any]],
+    profile: tuple[str, tuple[str, ...], str] | None = None,
+) -> None:
+    """Save or clear the shown dish options and profile snapshot for a chat (bounded LRU)."""
     if not options:
         _LAST_SHOWN_OPTIONS.pop(key, None)
         return
-    _LAST_SHOWN_OPTIONS[key] = [dict(item) for item in options]
+    _LAST_SHOWN_OPTIONS[key] = _ShownOptionsEntry(
+        profile=profile,
+        options=[dict(item) for item in options],
+    )
     _LAST_SHOWN_OPTIONS.move_to_end(key)
     while len(_LAST_SHOWN_OPTIONS) > MAX_CACHED_CHATS:
         _LAST_SHOWN_OPTIONS.popitem(last=False)
@@ -731,7 +770,7 @@ def clear_shown_options(key: str) -> None:
 
 
 def extract_shown_options(name: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build numbered dish options (number, dish_id, name, restaurant) from a compact tool result."""
+    """Build dish options (dish_id, name, restaurant) without synthetic ordinals."""
     options: list[dict[str, Any]] = []
     if name == "search_restaurants":
         restaurants = payload.get("restaurants")
@@ -749,7 +788,6 @@ def extract_shown_options(name: str, payload: dict[str, Any]) -> list[dict[str, 
                     continue
                 options.append(
                     {
-                        "number": len(options) + 1,
                         "dish_id": str(dish["id"]),
                         "name": str(dish.get("name") or ""),
                         "restaurant": rest_name,
@@ -765,7 +803,6 @@ def extract_shown_options(name: str, payload: dict[str, Any]) -> list[dict[str, 
                 continue
             options.append(
                 {
-                    "number": len(options) + 1,
                     "dish_id": str(dish["id"]),
                     "name": str(dish.get("name") or ""),
                     "restaurant": rest_name,
@@ -774,15 +811,60 @@ def extract_shown_options(name: str, payload: dict[str, Any]) -> list[dict[str, 
     return options[:MAX_LLM_DISHES]
 
 
+def merge_shown_options(
+    batches: list[list[dict[str, Any]]],
+    limit: int = MAX_SHOWN_OPTIONS,
+) -> list[dict[str, Any]]:
+    """Merge options from multiple tool calls in one turn, deduplicating by dish_id."""
+    if not batches:
+        return []
+    unique_total = len(
+        {
+            opt["dish_id"]
+            for batch in batches
+            for opt in batch
+            if opt.get("dish_id")
+        }
+    )
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if unique_total <= limit:
+        for batch in batches:
+            for opt in batch:
+                dish_id = opt.get("dish_id")
+                if not dish_id or dish_id in seen:
+                    continue
+                seen.add(dish_id)
+                merged.append(dict(opt))
+        return merged
+
+    idx = 0
+    while len(merged) < limit:
+        added_any = False
+        for batch in batches:
+            if idx < len(batch) and len(merged) < limit:
+                opt = batch[idx]
+                dish_id = opt.get("dish_id")
+                if dish_id and dish_id not in seen:
+                    seen.add(dish_id)
+                    merged.append(dict(opt))
+                added_any = True
+        if not added_any:
+            break
+        idx += 1
+    return merged
+
+
 def format_shown_options(options: list[dict[str, Any]]) -> str:
-    """Format saved dish options concisely so the model uses real dish_id values."""
+    """Format saved dish options without ordinals so numbers match the model's own last reply."""
     if not options:
         return ""
-    lines = ["Shown options (use dish_id for add_to_cart; never use price or number):"]
+    lines = [
+        "Shown options (dish_id | name | restaurant; match any number to your own last reply, "
+        "use dish_id for add_to_cart, never price):"
+    ]
     for opt in options:
-        lines.append(
-            f"{opt['number']}. dish_id={opt['dish_id']} | {opt['name']} | {opt['restaurant']}"
-        )
+        lines.append(f"{opt['dish_id']} | {opt['name']} | {opt['restaurant']}")
     return "\n".join(lines)
 
 
@@ -875,6 +957,7 @@ async def run_genie_turn(
     user_token: str,
     messages: list[ChatMessage],
     user_id: UUID | None = None,
+    conversation_id: UUID | str | None = None,
     llm_client: Any | None = None,
     model: str | None = None,
     max_steps: int = MAX_STEPS,
@@ -897,10 +980,24 @@ async def run_genie_turn(
 
         convo = _build_conversation(messages)
         remembered_limits = extract_user_limits(messages)
-        options_key = _chat_options_key(user_id, user_token)
-        if len(messages) == 1:
+        profile_snapshot = (
+            await asyncio.to_thread(_profile_snapshot, user_id)
+            if user_id is not None
+            else None
+        )
+        options_key = (
+            _chat_options_key(user_id, user_token, conversation_id)
+            if conversation_id is not None
+            else None
+        )
+        if options_key is not None and len(messages) == 1:
             clear_shown_options(options_key)
-        shown_options = get_shown_options(options_key)
+        shown_options = (
+            get_shown_options(options_key, profile=profile_snapshot)
+            if options_key is not None
+            else []
+        )
+        turn_option_batches: list[list[dict[str, Any]]] = []
         async with Client(mcp_url, auth=BearerAuth(user_token)) as mcp_client:
             listed = await mcp_client.list_tools()
             allowed_tools = mcp_tools_to_openai(listed.tools)
@@ -1047,8 +1144,16 @@ async def run_genie_turn(
                     payload, is_error = await _run_mcp_tool(mcp_client, name, sanitized_args or {})
                     llm_payload = _llm_safe_tool_payload(name, payload, is_error)
                     if not is_error and name in ("search_restaurants", "get_menu"):
-                        shown_options = extract_shown_options(name, llm_payload)
-                        set_shown_options(options_key, shown_options)
+                        call_options = extract_shown_options(name, llm_payload)
+                        if call_options:
+                            turn_option_batches.append(call_options)
+                            shown_options = merge_shown_options(turn_option_batches)
+                            if options_key is not None:
+                                set_shown_options(
+                                    options_key,
+                                    shown_options,
+                                    profile=profile_snapshot,
+                                )
                     ui_payload = _ui_safe_tool_payload(payload)
                     yield {
                         "type": "tool_result",

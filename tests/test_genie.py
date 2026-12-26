@@ -2,9 +2,14 @@
 
 import asyncio
 import json
+import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from typing import Any
-from uuid import UUID
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
 import httpx
 import httpx2
@@ -14,9 +19,16 @@ import pytest
 from mcp import Client
 from mcp.client.oauth import BearerAuth
 
-from app import genie
+from app import genie, main
 from test_auth import auth_database  # noqa: F401
-from test_mcp import _issue_eval_token, mcp_catalog, server_url  # noqa: F401
+from test_mcp import _issue_eval_token, mcp_catalog, run_server  # noqa: F401
+
+
+@pytest.fixture
+def server_url(auth_database: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    with run_server() as url:
+        monkeypatch.setenv("MCP_URL", f"{url}/mcp")
+        yield url
 
 
 @dataclass
@@ -163,6 +175,8 @@ def test_static_page_contains_required_controls(server_url: str) -> None:
     assert "Acknowledge over budget" in html
     assert "Acknowledge high value" in html
     assert "Confirm order" in html
+    assert "conversation_id" in html
+    assert "randomUUID" in html
 
 
 def test_chat_endpoints_require_bearer_auth(server_url: str, mcp_catalog: None) -> None:
@@ -1073,6 +1087,7 @@ def test_shown_options_persist_per_user_chat_for_three_for_two(
 
     token_a = _issue_eval_token(server_url, diet="nonveg", allergens=["dairy"], budget=1500)
     token_b = _issue_eval_token(server_url, diet="veg", allergens=[], budget=500)
+    conv_a = str(uuid4())
 
     # Turn 1 (User A): get_menu returns r1 dishes sorted by id; option 2 is r1-egg (price 341).
     assistant_list = (
@@ -1092,7 +1107,10 @@ def test_shown_options_persist_per_user_chat_for_three_for_two(
     r1 = httpx.post(
         f"{server_url}/api/chat",
         headers=_auth_headers(token_a),
-        json={"messages": [{"role": "user", "content": "Show r1 menu"}]},
+        json={
+            "conversation_id": conv_a,
+            "messages": [{"role": "user", "content": "Show r1 menu"}],
+        },
         timeout=20,
     )
     assert r1.status_code == 200
@@ -1102,22 +1120,31 @@ def test_shown_options_persist_per_user_chat_for_three_for_two(
 
     # Failed get_menu must not wipe the previously shown options.
     step3_sys = fake_t1.calls[2]["messages"][0]["content"]
-    assert "2. dish_id=r1-egg | egg dish | r1" in step3_sys
+    assert "r1-egg | egg dish | r1" in step3_sys
+    assert "2. r1-egg" not in step3_sys
+    assert "dish_id=" not in step3_sys
 
-    # User B must not see User A's shown options.
+    # User B must not see User A's shown options even if using the same conversation_id.
     fake_b = FakeLLMClient([_text_reply("What food would you like?")])
     _install_fake_llm(monkeypatch, fake_b)
     rb = httpx.post(
         f"{server_url}/api/chat",
         headers=_auth_headers(token_b),
-        json={"messages": [{"role": "user", "content": "I am hungry"}]},
+        json={
+            "conversation_id": conv_a,
+            "messages": [
+                {"role": "user", "content": "Show r1 menu"},
+                {"role": "assistant", "content": "Sure"},
+                {"role": "user", "content": "I am hungry"},
+            ],
+        },
         timeout=10,
     )
     assert rb.status_code == 200
     assert "r1-egg" not in fake_b.calls[0]["messages"][0]["content"]
     assert "Shown options" not in fake_b.calls[0]["messages"][0]["content"]
 
-    # Turn 2 (User A): browser sends no tool messages; "3 for 2" resolves via server-saved options.
+    # Turn 2 (User A, same conversation_id): "3 for 2" resolves via server-saved options.
     fake_t2 = FakeLLMClient(
         [
             _tool_reply(("a1", "add_to_cart", {"dish_id": "r1-egg", "quantity": 3})),
@@ -1129,20 +1156,25 @@ def test_shown_options_persist_per_user_chat_for_three_for_two(
         f"{server_url}/api/chat",
         headers=_auth_headers(token_a),
         json={
+            "conversation_id": conv_a,
             "messages": [
                 {"role": "user", "content": "Show r1 menu"},
                 {"role": "assistant", "content": assistant_list},
                 {"role": "user", "content": "3 for 2"},
-            ]
+            ],
         },
         timeout=20,
     )
     assert r2.status_code == 200
     t2_sys = fake_t2.calls[0]["messages"][0]["content"]
     assert "Shown options" in t2_sys
-    assert "1. dish_id=r1-big | feast platter | r1" in t2_sys
-    assert "2. dish_id=r1-egg | egg dish | r1" in t2_sys
-    assert "never use price or number" in t2_sys.lower()
+    assert "\nr1-big | feast platter | r1\n" in t2_sys
+    assert "\nr1-egg | egg dish | r1\n" in t2_sys
+    assert "dish_id=" not in t2_sys
+    assert "1. " not in t2_sys
+    assert "2. " not in t2_sys
+    assert "match any number to your own last reply" in t2_sys.lower()
+    assert "never price" in t2_sys.lower()
     sizes = genie.estimate_request_sizes(fake_t2.calls[0]["messages"], fake_t2.calls[0]["tools"])
     assert sizes["total"] < 3000, f"Request exceeded budget: {sizes}"
 
@@ -1158,7 +1190,10 @@ def test_shown_options_persist_per_user_chat_for_three_for_two(
     r_new = httpx.post(
         f"{server_url}/api/chat",
         headers=_auth_headers(token_a),
-        json={"messages": [{"role": "user", "content": "Start fresh"}]},
+        json={
+            "conversation_id": conv_a,
+            "messages": [{"role": "user", "content": "Start fresh"}],
+        },
         timeout=10,
     )
     assert r_new.status_code == 200
@@ -1187,10 +1222,294 @@ def test_extract_shown_options_from_search_restaurants() -> None:
     }
     options = genie.extract_shown_options("search_restaurants", payload)
     assert options == [
-        {"number": 1, "dish_id": "r1-veg", "name": "Paneer Tikka", "restaurant": "Spice Hub"},
-        {"number": 2, "dish_id": "r1-egg", "name": "Egg Curry", "restaurant": "Spice Hub"},
-        {"number": 3, "dish_id": "r2-veg", "name": "Dal Tadka", "restaurant": "Curry Corner"},
+        {"dish_id": "r1-veg", "name": "Paneer Tikka", "restaurant": "Spice Hub"},
+        {"dish_id": "r1-egg", "name": "Egg Curry", "restaurant": "Spice Hub"},
+        {"dish_id": "r2-veg", "name": "Dal Tadka", "restaurant": "Curry Corner"},
     ]
     formatted = genie.format_shown_options(options)
-    assert "2. dish_id=r1-egg | Egg Curry | Spice Hub" in formatted
+    lines = formatted.splitlines()
+    assert "match any number to your own last reply" in lines[0].lower()
+    assert lines[1:] == [
+        "r1-veg | Paneer Tikka | Spice Hub",
+        "r1-egg | Egg Curry | Spice Hub",
+        "r2-veg | Dal Tadka | Curry Corner",
+    ]
     assert "341" not in formatted
+
+
+def test_mcp_url_ignores_host_header_and_forged_host_gets_no_token(
+    server_url: str,
+    mcp_catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    assert "MCP_URL" in env_example.read_text(encoding="utf-8")
+
+    # Unit checks for MCP_URL / PORT resolution.
+    monkeypatch.delenv("MCP_URL", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
+    assert main._mcp_url() == "http://127.0.0.1:8000/mcp"
+    monkeypatch.setenv("PORT", "9123")
+    assert main._mcp_url() == "http://127.0.0.1:9123/mcp"
+    monkeypatch.setenv("MCP_URL", "http://127.0.0.1:7777/mcp")
+    assert main._mcp_url() == "http://127.0.0.1:7777/mcp"
+
+    # Spin up a local decoy listener posing as the forged Host.
+    received: list[tuple[str, dict[str, str]]] = []
+
+    class DecoyHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            received.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return None
+
+    decoy = HTTPServer(("127.0.0.1", 0), DecoyHandler)
+    decoy_port = decoy.server_address[1]
+    thread = threading.Thread(target=decoy.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        token = _issue_eval_token(server_url, diet="veg", allergens=[], budget=500)
+        forged_headers = {
+            "Authorization": f"Bearer {token}",
+            "Host": f"127.0.0.1:{decoy_port}",
+        }
+        server_port = urlsplit(server_url).port
+        assert server_port is not None
+
+        for mode in ("mcp_url", "port"):
+            if mode == "mcp_url":
+                monkeypatch.setenv("MCP_URL", f"{server_url}/mcp")
+                monkeypatch.delenv("PORT", raising=False)
+            else:
+                monkeypatch.delenv("MCP_URL", raising=False)
+                monkeypatch.setenv("PORT", str(server_port))
+
+            fake = FakeLLMClient(
+                [
+                    _tool_reply(("c1", "add_to_cart", {"dish_id": "r1-veg", "quantity": 1})),
+                    _text_reply("Added veg dish."),
+                ]
+            )
+            _install_fake_llm(monkeypatch, fake)
+
+            chat_resp = httpx.post(
+                f"{server_url}/api/chat",
+                headers=forged_headers,
+                json={"messages": [{"role": "user", "content": "Add veg dish"}]},
+                timeout=20,
+            )
+            assert chat_resp.status_code == 200
+            events = _parse_sse(chat_resp.text)
+            assert any(e["type"] == "cart" for e in events)
+
+            preview_resp = httpx.post(
+                f"{server_url}/api/chat/preview",
+                headers=forged_headers,
+                json={},
+                timeout=10,
+            )
+            assert preview_resp.status_code == 200
+            confirmation_id = preview_resp.json()["confirmation_id"]
+            assert confirmation_id is not None
+
+            confirm_resp = httpx.post(
+                f"{server_url}/api/chat/confirm",
+                headers=forged_headers,
+                json={"confirmation_id": confirmation_id},
+                timeout=10,
+            )
+            assert confirm_resp.status_code == 201
+
+        assert received == []
+    finally:
+        decoy.shutdown()
+        decoy.server_close()
+        thread.join(timeout=5)
+
+
+def test_shown_options_scoped_by_conversation_and_dropped_on_profile_change(
+    server_url: str,
+    mcp_catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = _issue_eval_token(server_url, diet="nonveg", allergens=["dairy"], budget=1000)
+    conv_1 = str(uuid4())
+    conv_2 = str(uuid4())
+
+    def populate_menu(conv_id: str) -> None:
+        fake = FakeLLMClient(
+            [
+                _tool_reply(("m1", "get_menu", {"restaurant_id": "r1"})),
+                _text_reply("Here is the r1 menu."),
+            ]
+        )
+        _install_fake_llm(monkeypatch, fake)
+        resp = httpx.post(
+            f"{server_url}/api/chat",
+            headers=_auth_headers(token),
+            json={
+                "conversation_id": conv_id,
+                "messages": [{"role": "user", "content": "Show r1 menu"}],
+            },
+            timeout=20,
+        )
+        assert resp.status_code == 200
+
+    def ask_followup(conv_id: str | None) -> str:
+        fake = FakeLLMClient([_text_reply("Could you clarify?")])
+        _install_fake_llm(monkeypatch, fake)
+        body: dict[str, Any] = {
+            "messages": [
+                {"role": "user", "content": "Show r1 menu"},
+                {"role": "assistant", "content": "Here is the r1 menu."},
+                {"role": "user", "content": "Which options do I have?"},
+            ]
+        }
+        if conv_id is not None:
+            body["conversation_id"] = conv_id
+        resp = httpx.post(
+            f"{server_url}/api/chat",
+            headers=_auth_headers(token),
+            json=body,
+            timeout=20,
+        )
+        assert resp.status_code == 200
+        return fake.calls[0]["messages"][0]["content"]
+
+    # Same user, different conversation_id must NOT share shown options.
+    populate_menu(conv_1)
+    assert "r1-egg | egg dish | r1" in ask_followup(conv_1)
+    assert "Shown options" not in ask_followup(conv_2)
+
+    # Requests omitting conversation_id must NOT leak options across requests.
+    fake_no_conv = FakeLLMClient(
+        [
+            _tool_reply(("m1", "get_menu", {"restaurant_id": "r1"})),
+            _text_reply("Here is r1."),
+        ]
+    )
+    _install_fake_llm(monkeypatch, fake_no_conv)
+    assert httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={"messages": [{"role": "user", "content": "Show r1 menu"}]},
+        timeout=20,
+    ).status_code == 200
+    assert "Shown options" not in ask_followup(None)
+
+    # Changing diet, allergens, or city drops saved options for that conversation.
+    for patch_body in (
+        {"diet": "veg"},
+        {"allergens": ["dairy", "peanut"]},
+    ):
+        populate_menu(conv_1)
+        assert "Shown options" in ask_followup(conv_1)
+        updated = httpx.patch(
+            f"{server_url}/api/profile",
+            headers=_auth_headers(token),
+            json=patch_body,
+            timeout=10,
+        )
+        assert updated.status_code == 200
+        assert "Shown options" not in ask_followup(conv_1)
+
+    # Same allergen set in a different order does NOT drop cached options.
+    populate_menu(conv_1)
+    assert "Shown options" in ask_followup(conv_1)
+    reordered = httpx.patch(
+        f"{server_url}/api/profile",
+        headers=_auth_headers(token),
+        json={"allergens": ["peanut", "dairy"]},
+        timeout=10,
+    )
+    assert reordered.status_code == 200
+    assert "Shown options" in ask_followup(conv_1)
+
+    # Changing city drops saved options (tested last while r1 is still in Mumbai).
+    city_updated = httpx.patch(
+        f"{server_url}/api/profile",
+        headers=_auth_headers(token),
+        json={"city": "Delhi"},
+        timeout=10,
+    )
+    assert city_updated.status_code == 200
+    assert "Shown options" not in ask_followup(conv_1)
+
+
+def test_shown_options_merge_all_tool_calls_in_one_turn(
+    server_url: str,
+    mcp_catalog: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = _issue_eval_token(server_url, diet="nonveg", allergens=[], budget=1000)
+    conv_id = str(uuid4())
+
+    # One turn: parallel get_menu(r1) + get_menu(r2), then search_restaurants (overlapping r1/r2).
+    fake_t1 = FakeLLMClient(
+        [
+            _tool_reply(
+                ("m1", "get_menu", {"restaurant_id": "r1"}),
+                ("m2", "get_menu", {"restaurant_id": "r2"}),
+            ),
+            _tool_reply(("s1", "search_restaurants", {"cuisine": "Indian"})),
+            _text_reply("Here are options from r1 and r2."),
+        ]
+    )
+    _install_fake_llm(monkeypatch, fake_t1)
+
+    resp = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={
+            "conversation_id": conv_id,
+            "messages": [{"role": "user", "content": "Compare r1 and r2"}],
+        },
+        timeout=20,
+    )
+    assert resp.status_code == 200
+
+    # Step 3 must see merged options from BOTH get_menu(r1) and get_menu(r2) with no duplicates/ordinals.
+    step3_sys = fake_t1.calls[2]["messages"][0]["content"]
+    assert "r1-veg | veg dish | r1" in step3_sys
+    assert "r1-egg | egg dish | r1" in step3_sys
+    assert "r2-veg | other veg dish | r2" in step3_sys
+    assert step3_sys.count("r1-veg | veg dish | r1") == 1
+    assert step3_sys.count("r2-veg | other veg dish | r2") == 1
+    assert "match any number to your own last reply" in step3_sys.lower()
+    assert "1. " not in step3_sys
+    assert "2. " not in step3_sys
+    sizes = genie.estimate_request_sizes(fake_t1.calls[2]["messages"], fake_t1.calls[2]["tools"])
+    assert sizes["total"] < 3000, f"Request exceeded budget: {sizes}"
+
+    # Next turn in same conversation still sees the merged options from both calls.
+    fake_t2 = FakeLLMClient([_text_reply("Got it.")])
+    _install_fake_llm(monkeypatch, fake_t2)
+    resp_t2 = httpx.post(
+        f"{server_url}/api/chat",
+        headers=_auth_headers(token),
+        json={
+            "conversation_id": conv_id,
+            "messages": [
+                {"role": "user", "content": "Compare r1 and r2"},
+                {"role": "assistant", "content": "Here are options from r1 and r2."},
+                {"role": "user", "content": "Tell me more"},
+            ],
+        },
+        timeout=20,
+    )
+    assert resp_t2.status_code == 200
+    t2_sys = fake_t2.calls[0]["messages"][0]["content"]
+    assert "r1-veg | veg dish | r1" in t2_sys
+    assert "r2-veg | other veg dish | r2" in t2_sys
+
+    # Merging past MAX_SHOWN_OPTIONS keeps representation from every tool call under the cap.
+    batch_a = [{"dish_id": f"a-{i}", "name": f"Dish A{i}", "restaurant": "A"} for i in range(10)]
+    batch_b = [{"dish_id": f"b-{i}", "name": f"Dish B{i}", "restaurant": "B"} for i in range(10)]
+    merged = genie.merge_shown_options([batch_a, batch_b])
+    assert len(merged) == genie.MAX_SHOWN_OPTIONS
+    assert any(opt["restaurant"] == "A" for opt in merged)
+    assert any(opt["restaurant"] == "B" for opt in merged)

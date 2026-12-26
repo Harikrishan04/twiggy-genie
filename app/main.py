@@ -63,11 +63,12 @@ UserId = Annotated[UUID, Depends(current_user)]
 UserToken = Annotated[str, Depends(current_token)]
 
 
-def _mcp_url(request: Request) -> str:
+def _mcp_url() -> str:
     configured = os.environ.get("MCP_URL", "").strip()
     if configured:
         return configured
-    return str(request.url.replace(path="/mcp", query="", fragment=""))
+    port = os.environ.get("PORT", "").strip() or "8000"
+    return f"http://127.0.0.1:{port}/mcp"
 
 
 @app.get("/", response_class=FileResponse)
@@ -148,17 +149,17 @@ def cancel_order(order_id: UUID, user_id: UserId) -> services.Order:
 @app.post("/api/chat")
 async def chat(
     data: genie.ChatInput,
-    request: Request,
     auth: Annotated[tuple[UUID, str], Depends(current_auth)],
 ) -> StreamingResponse:
     user_id, token = auth
-    mcp_url = _mcp_url(request)
+    mcp_url = _mcp_url()
 
     async def event_stream() -> AsyncIterator[str]:
         async for event in genie.run_genie_turn(
             mcp_url=mcp_url,
             user_token=token,
             user_id=user_id,
+            conversation_id=data.conversation_id,
             messages=data.messages,
         ):
             yield genie.format_sse(event)
@@ -173,11 +174,10 @@ async def chat(
 @app.post("/api/chat/preview")
 async def chat_preview(
     data: genie.ChatPreviewInput,
-    request: Request,
     token: UserToken,
 ) -> dict:
     return await genie.preview_order_via_mcp(
-        mcp_url=_mcp_url(request),
+        mcp_url=_mcp_url(),
         user_token=token,
         acknowledge_over_budget=data.acknowledge_over_budget,
         acknowledge_high_value=data.acknowledge_high_value,
@@ -187,11 +187,10 @@ async def chat_preview(
 @app.post("/api/chat/confirm", status_code=201)
 async def chat_confirm(
     data: genie.ChatConfirmInput,
-    request: Request,
     token: UserToken,
 ) -> dict:
     return await genie.place_order_via_mcp(
-        mcp_url=_mcp_url(request),
+        mcp_url=_mcp_url(),
         user_token=token,
         confirmation_id=data.confirmation_id,
     )
